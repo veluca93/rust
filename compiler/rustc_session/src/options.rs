@@ -845,6 +845,7 @@ mod desc {
     pub(crate) const parse_offload: &str = "a comma separated list of settings: `Host=<Absolute-Path>`, `HostMetadata=<Absolute-Path>`, `Device` (empty manifest) or `Device=<Absolute-Path>`, `Test`";
     pub(crate) const parse_comma_list: &str = "a comma-separated list of strings";
     pub(crate) const parse_opt_comma_list: &str = parse_comma_list;
+    pub(crate) const parse_rust_abi_opt: &str = "a comma-separated list of: `none`, `agg16`";
     pub(crate) const parse_number: &str = "a number";
     pub(crate) const parse_opt_number: &str = parse_number;
     pub(crate) const parse_frame_pointer: &str = "one of `true`/`yes`/`on`, `false`/`no`/`off`, or (with -Zunstable-options) `non-leaf` or `always`";
@@ -1168,6 +1169,11 @@ pub mod parse {
         } else {
             false
         }
+    }
+
+    pub(crate) fn parse_rust_abi_opt(slot: &mut Vec<String>, v: Option<&str>) -> bool {
+        parse_comma_list(slot, v)
+            && rustc_abi::RustAbiOpt::from_flags(slot.iter().map(String::as_str)).is_ok()
     }
 
     pub(crate) fn parse_comma_list(slot: &mut Vec<String>, v: Option<&str>) -> bool {
@@ -2841,6 +2847,9 @@ written to standard error output)"),
     retpoline_external_thunk: bool = (false, parse_bool, [TRACKED] { TARGET_MODIFIER: RetpolineExternalThunk },
         "enables retpoline-external-thunk, retpoline-indirect-branches and retpoline-indirect-calls \
         target features (default: no)"),
+    rust_abi_opt: Vec<String> = (Vec::new(), parse_rust_abi_opt, [TRACKED],
+        "experimental signature-driven changes to the `extern \"Rust\"` calling convention \
+        (comma separated; all linked crates must agree)"),
     #[rustc_lint_opt_deny_field_access("use `Session::sanitizers()` instead of this field")]
     sanitizer: SanitizerSet = (SanitizerSet::empty(), parse_sanitizers, [TRACKED] { TARGET_MODIFIER: Sanitizer },
         "use a sanitizer"),

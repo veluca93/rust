@@ -816,12 +816,26 @@ impl<'a, Ty> FnAbi<'a, Ty> {
             _ => false,
         };
 
-        for (arg_idx, arg) in self
-            .args
-            .iter_mut()
-            .enumerate()
-            .map(|(idx, arg)| (Some(idx), arg))
-            .chain(iter::once((None, &mut self.ret)))
+        // `-Zrust-abi-opt` is only implemented for the x86_64 and aarch64 hard-float conventions.
+        let opt = cx.rust_abi_opt();
+        let abi_opt = opt.any_enabled()
+            && matches!(spec.arch, Arch::X86_64 | Arch::AArch64)
+            && spec.rustc_abi != Some(RustcAbi::Softfloat)
+            && matches!(self.conv, CanonAbi::Rust | CanonAbi::RustCold);
+        let ptr_size = Primitive::Pointer(AddressSpace::ZERO).size(cx);
+        let max_agg_size = if abi_opt {
+            Size::from_bytes(opt.max_aggregate_bytes()).max(ptr_size)
+        } else {
+            ptr_size
+        };
+        // Under `-Zrust-abi-opt`, an aggregate argument is only passed in registers if all of its
+        // registers are still available, so that it is never split between registers and the
+        // stack. The return value is visited first because on x86_64 an indirect return consumes
+        // an integer argument register for the return area pointer.
+        let mut regs = ArgRegs::new(&spec.arch);
+
+        for (arg_idx, arg) in iter::once((None, &mut self.ret))
+            .chain(self.args.iter_mut().enumerate().map(|(idx, arg)| (Some(idx), arg)))
         {
             // If the logic above already picked a specific type to cast the argument to, leave that
             // in place.
@@ -845,6 +859,17 @@ impl<'a, Ty> FnAbi<'a, Ty> {
             {
                 extend_bool(a_attrs, a);
                 extend_bool(b_attrs, b);
+            }
+
+            if abi_opt && arg_idx.is_some() {
+                match arg.layout.backend_repr {
+                    BackendRepr::Scalar(scalar) => regs.take_scalar(cx, scalar),
+                    BackendRepr::ScalarPair { a, b, .. } => {
+                        regs.take_scalar(cx, a);
+                        regs.take_scalar(cx, b);
+                    }
+                    _ => {}
+                }
             }
 
             if arg_idx.is_none()
@@ -897,6 +922,9 @@ impl<'a, Ty> FnAbi<'a, Ty> {
                 // The adjustment is not necessary nor desired for types with a vector
                 // representation; those are handled below.
                 arg.make_indirect();
+                if abi_opt {
+                    regs.take_indirect(&spec.arch, true, false);
+                }
                 continue;
             }
 
@@ -912,16 +940,34 @@ impl<'a, Ty> FnAbi<'a, Ty> {
                     assert!(is_indirect_not_on_stack);
 
                     let size = arg.layout.size;
-                    if arg.layout.is_sized()
-                        && size <= Primitive::Pointer(AddressSpace::ZERO).size(cx)
-                    {
+                    if arg.layout.is_sized() && size <= ptr_size {
+                        if abi_opt && arg_idx.is_some() {
+                            regs.int = regs.int.saturating_sub(1);
+                        }
                         // We want to pass small aggregates as immediates, but using
                         // an LLVM aggregate type for this leads to bad optimizations,
                         // so we pick an appropriately sized integer type instead.
                         arg.cast_to_maybe_noundef(Reg { kind: RegKind::Integer, size }, cx);
+                    } else if abi_opt && arg.layout.is_sized() {
+                        let is_ret = arg_idx.is_none();
+                        match classify_rust_abi_aggregate(cx, arg.layout, is_ret, max_agg_size) {
+                            Some((cast, needed_int, needed_fp))
+                                if is_ret || (needed_int <= regs.int && needed_fp <= regs.fp) =>
+                            {
+                                if !is_ret {
+                                    regs.int -= needed_int;
+                                    regs.fp -= needed_fp;
+                                }
+                                arg.cast_to_maybe_noundef(cast, cx);
+                            }
+                            // Passed by reference, or returned through a return area pointer.
+                            _ => regs.take_indirect(&spec.arch, is_ret, false),
+                        }
                     } else if self.conv == CanonAbi::RustTail && arg_idx.is_some() {
                         assert!(arg.layout.is_sized(), "extern \"tail\" arguments must be sized");
                         arg.pass_by_stack_offset(None);
+                    } else if abi_opt {
+                        regs.take_indirect(&spec.arch, arg_idx.is_none(), arg.layout.is_unsized());
                     }
                 }
 
@@ -943,6 +989,11 @@ impl<'a, Ty> FnAbi<'a, Ty> {
                     // found in #44367 and the comment on `can_pass_simd_directly`.
                     if spec.simd_types_indirect && !can_pass_simd_directly(arg) {
                         arg.make_indirect();
+                        if abi_opt && arg_idx.is_some() {
+                            regs.int = regs.int.saturating_sub(1);
+                        }
+                    } else if abi_opt && arg_idx.is_some() {
+                        regs.fp = regs.fp.saturating_sub(1);
                     }
                 }
 
@@ -950,6 +1001,287 @@ impl<'a, Ty> FnAbi<'a, Ty> {
             }
         }
     }
+}
+
+/// Argument registers still available while assigning `-Zrust-abi-opt` argument passing modes.
+struct ArgRegs {
+    int: usize,
+    fp: usize,
+}
+
+impl ArgRegs {
+    fn new(arch: &Arch) -> Self {
+        let int = match arch {
+            Arch::X86_64 => 6,
+            Arch::AArch64 => 8,
+            _ => 0,
+        };
+        ArgRegs { int, fp: 8 }
+    }
+
+    fn take_scalar<C: HasDataLayout>(&mut self, cx: &C, scalar: Scalar) {
+        match scalar.primitive() {
+            Primitive::Float(_) => self.fp = self.fp.saturating_sub(1),
+            Primitive::Int(..) | Primitive::Pointer(_) => {
+                let regs = scalar.size(cx).bytes().div_ceil(8) as usize;
+                self.int = self.int.saturating_sub(regs);
+            }
+        }
+    }
+
+    /// Accounts for an argument passed by reference, or for an indirect return value.
+    fn take_indirect(&mut self, arch: &Arch, is_ret: bool, is_unsized: bool) {
+        let regs = match (is_ret, arch) {
+            // The return area pointer is passed in `%rdi` on x86_64 and in `x8` (which is not an
+            // argument register) on aarch64.
+            (true, Arch::X86_64) => 1,
+            (true, _) => 0,
+            (false, _) if is_unsized => 2,
+            (false, _) => 1,
+        };
+        self.int = self.int.saturating_sub(regs);
+    }
+}
+
+/// Chooses how a `BackendRepr::Memory` aggregate larger than a pointer is passed (or, if `is_ret`,
+/// returned) in registers under `-Zrust-abi-opt`, returning the cast type and the number of
+/// integer and floating-point registers it needs, or `None` if it should stay indirect.
+///
+/// This depends only on `layout` and the target, so every caller and callee of a function agree.
+fn classify_rust_abi_aggregate<'a, Ty, C>(
+    cx: &C,
+    layout: TyAndLayout<'a, Ty>,
+    is_ret: bool,
+    max_agg_size: Size,
+) -> Option<(CastTarget, usize, usize)>
+where
+    Ty: TyAbiInterface<'a, C> + Copy,
+    C: HasDataLayout + HasTargetSpec,
+{
+    let size = layout.size;
+    let bytes = size.bytes();
+    // Byte buffers with low alignment are left in memory: loading them into registers needs
+    // unaligned or partial loads that cost more than passing a pointer.
+    if bytes <= 8 || size > max_agg_size || layout.align.abi.bytes() < 4 {
+        return None;
+    }
+    // Values that straddle a register boundary would have to be reassembled from two registers,
+    // which defeats SROA and causes store-to-load forwarding stalls.
+    let mut variant_budget = 8;
+    if has_unaligned_or_straddling_sublayout(cx, layout, Size::ZERO, &mut variant_budget) {
+        return None;
+    }
+    let n = bytes.div_ceil(8) as usize;
+
+    // An integer cast covering `size`. A trailing half-word is passed as `i32` so that the cast
+    // type does not extend past the end of the value.
+    let int_cast_target = |size: Size| -> CastTarget {
+        let b = size.bytes();
+        if b > 8 && b % 8 == 4 {
+            let mut prefix = ArrayVec::<Reg, 8>::new();
+            for _ in 0..(b / 8) {
+                prefix.push(Reg::i64());
+            }
+            CastTarget::prefixed(prefix, Uniform::from(Reg::i32()))
+        } else {
+            CastTarget::from(Uniform::new(Reg::i64(), size))
+        }
+    };
+
+    match cx.target_spec().arch {
+        Arch::AArch64 => {
+            if let Ok(ha) = layout.homogeneous_aggregate(cx)
+                && let Some(unit) = ha.unit()
+                && unit.kind == RegKind::Float
+            {
+                let count = (bytes / unit.size.bytes()) as usize;
+                if count <= 4 {
+                    return Some((CastTarget::from(Uniform::consecutive(unit, size)), 0, count));
+                }
+            }
+            Some((int_cast_target(size), n, 0))
+        }
+        Arch::X86_64 => {
+            let mut classes = [None; 4];
+            let mut variant_budget = 8;
+            classify_eightbytes(cx, layout, &mut classes, Size::ZERO, &mut variant_budget).ok()?;
+
+            // x86_64 returns values in up to three integer registers (`%rax`, `%rdx`, `%rcx`) and
+            // two SSE registers (`%xmm0`, `%xmm1`).
+            let (max_ret_int, max_ret_sse) = (3, 2);
+            let mut needed_int = 0usize;
+            let mut needed_sse = 0usize;
+            for class in &mut classes[..n] {
+                let mut c = class.unwrap_or(EightbyteClass::Int);
+                if is_ret && c == EightbyteClass::Sse && needed_sse >= max_ret_sse {
+                    c = EightbyteClass::Int;
+                }
+                *class = Some(c);
+                match c {
+                    EightbyteClass::Int => needed_int += 1,
+                    EightbyteClass::Sse => needed_sse += 1,
+                }
+            }
+            if is_ret && (needed_int > max_ret_int || needed_sse > max_ret_sse) {
+                return None;
+            }
+            if needed_sse == 0 {
+                return Some((int_cast_target(size), needed_int, 0));
+            }
+            let mut prefix = ArrayVec::<Reg, 8>::new();
+            for (k, class) in classes[..n].iter().enumerate() {
+                let rem = if k + 1 == n { bytes - (k as u64) * 8 } else { 8 };
+                prefix.push(match (class.unwrap_or(EightbyteClass::Int), rem) {
+                    (EightbyteClass::Sse, 4) => Reg::f32(),
+                    (EightbyteClass::Sse, _) => Reg::f64(),
+                    (EightbyteClass::Int, 4) => Reg::i32(),
+                    (EightbyteClass::Int, _) => Reg::i64(),
+                });
+            }
+            Some((
+                CastTarget::prefixed(prefix, Uniform::new(Reg::i64(), Size::ZERO)),
+                needed_int,
+                needed_sse,
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Returns whether `layout`, placed at offset `off`, contains a misaligned value, or a scalar,
+/// array, or union that is split across an 8-byte register boundary. Multi-variant layouts visit
+/// every variant, up to a total of `variant_budget` variants.
+fn has_unaligned_or_straddling_sublayout<'a, Ty, C>(
+    cx: &C,
+    layout: TyAndLayout<'a, Ty>,
+    off: Size,
+    variant_budget: &mut usize,
+) -> bool
+where
+    Ty: TyAbiInterface<'a, C> + Copy,
+    C: HasDataLayout,
+{
+    if layout.is_zst() {
+        return false;
+    }
+    if !off.is_aligned(layout.align.abi) {
+        return true;
+    }
+    let sz = layout.size.bytes();
+    let ob = off.bytes();
+    if matches!(
+        layout.backend_repr,
+        BackendRepr::Scalar(_)
+            | BackendRepr::SimdVector { .. }
+            | BackendRepr::SimdScalableVector { .. }
+    ) || matches!(layout.fields, FieldsShape::Array { .. } | FieldsShape::Union(_))
+    {
+        if sz > 8 && ob % 8 != 0 {
+            return true;
+        }
+        if sz > 1 && sz <= 8 && (ob / 8) != ((ob + sz - 1) / 8) {
+            return true;
+        }
+        if let FieldsShape::Array { count, .. } = layout.fields {
+            let elem = layout.field(cx, 0);
+            return count > 0 && has_unaligned_or_straddling_sublayout(cx, elem, off, variant_budget);
+        }
+        if !matches!(layout.fields, FieldsShape::Union(_)) {
+            return false;
+        }
+    }
+    if let FieldsShape::Arbitrary { .. } = layout.fields {
+        for i in 0..layout.fields.count() {
+            let field = layout.field(cx, i);
+            let field_off = off + layout.fields.offset(i);
+            if has_unaligned_or_straddling_sublayout(cx, field, field_off, variant_budget) {
+                return true;
+            }
+        }
+    }
+    if let Variants::Multiple { variants, .. } = &layout.variants {
+        if variants.len() > *variant_budget {
+            return true;
+        }
+        *variant_budget -= variants.len();
+        for variant_idx in variants.indices() {
+            let variant = layout.for_variant(cx, variant_idx);
+            if has_unaligned_or_straddling_sublayout(cx, variant, off, variant_budget) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The register class of an eightbyte of an aggregate, as in the SysV x86_64 classification.
+/// `Int` is ordered first so that merging two classes with `min` prefers it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum EightbyteClass {
+    Int,
+    Sse,
+}
+
+/// Merges the register classes of the scalars in `layout`, placed at offset `off`, into
+/// `classes`. Fails for misaligned values, scalable vectors, values past 32 bytes, or more than
+/// `variant_budget` variants in total.
+fn classify_eightbytes<'a, Ty, C>(
+    cx: &C,
+    layout: TyAndLayout<'a, Ty>,
+    classes: &mut [Option<EightbyteClass>; 4],
+    off: Size,
+    variant_budget: &mut usize,
+) -> Result<(), ()>
+where
+    Ty: TyAbiInterface<'a, C> + Copy,
+    C: HasDataLayout,
+{
+    if !off.is_aligned(layout.align.abi) {
+        return if layout.is_zst() { Ok(()) } else { Err(()) };
+    }
+    let class = match layout.backend_repr {
+        BackendRepr::Scalar(scalar) => match scalar.primitive() {
+            Primitive::Int(..) | Primitive::Pointer(_) => EightbyteClass::Int,
+            Primitive::Float(_) => EightbyteClass::Sse,
+        },
+        BackendRepr::SimdVector { .. } => {
+            if layout.size.bytes() > 8 {
+                EightbyteClass::Int
+            } else {
+                EightbyteClass::Sse
+            }
+        }
+        BackendRepr::SimdScalableVector { .. } => return Err(()),
+        BackendRepr::ScalarPair { .. } | BackendRepr::Memory { .. } => {
+            for i in 0..layout.fields.count() {
+                let field_off = off + layout.fields.offset(i);
+                classify_eightbytes(cx, layout.field(cx, i), classes, field_off, variant_budget)?;
+            }
+            if let Variants::Multiple { variants, .. } = &layout.variants {
+                if variants.len() > *variant_budget {
+                    return Err(());
+                }
+                *variant_budget -= variants.len();
+                for variant_idx in variants.indices() {
+                    let variant = layout.for_variant(cx, variant_idx);
+                    classify_eightbytes(cx, variant, classes, off, variant_budget)?;
+                }
+            }
+            return Ok(());
+        }
+    };
+    if layout.size == Size::ZERO {
+        return Ok(());
+    }
+    let first = (off.bytes() / 8) as usize;
+    let last = ((off.bytes() + layout.size.bytes() - 1) / 8) as usize;
+    if last >= classes.len() {
+        return Err(());
+    }
+    for slot in &mut classes[first..=last] {
+        *slot = Some(slot.map_or(class, |old| old.min(class)));
+    }
+    Ok(())
 }
 
 /// Determines whether `layout` contains no uninit bytes (no padding, no unions),

@@ -800,6 +800,56 @@ impl TargetDataLayout {
 
 pub trait HasDataLayout {
     fn data_layout(&self) -> &TargetDataLayout;
+
+    /// The experimental `extern "Rust"` calling convention options selected by
+    /// `-Zrust-abi-opt`. Contexts without access to the session use the default convention.
+    #[inline]
+    fn rust_abi_opt(&self) -> RustAbiOpt {
+        RustAbiOpt::default()
+    }
+}
+
+/// Experimental changes to the `extern "Rust"` calling convention, selected with
+/// `-Zrust-abi-opt=<comma-separated list>`.
+///
+/// Every option is a pure function of the function signature, the argument layouts, and the
+/// target, never of a function body. This keeps the convention identical across codegen units,
+/// crates (including pipelined `.rmeta` builds), optimization levels, `fn` pointers, and `dyn`
+/// vtables. All crates linked together must use the same options.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct RustAbiOpt {
+    /// Pass and return `BackendRepr::Memory` aggregates of up to 16 bytes in up to two
+    /// registers (`PassMode::Cast`) instead of by reference.
+    pub agg16: bool,
+}
+
+impl RustAbiOpt {
+    /// Parses the values passed to `-Zrust-abi-opt`.
+    pub fn from_flags<'a>(flags: impl IntoIterator<Item = &'a str>) -> Result<Self, String> {
+        let mut opt = Self::default();
+        for flag in flags {
+            for part in flag.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                match part {
+                    // The default convention; useful for overriding a build-wide setting.
+                    "none" => {}
+                    "agg16" => opt.agg16 = true,
+                    other => return Err(format!("unknown `-Zrust-abi-opt` option `{other}`")),
+                }
+            }
+        }
+        Ok(opt)
+    }
+
+    #[inline]
+    pub fn any_enabled(&self) -> bool {
+        self.agg16
+    }
+
+    /// The largest `BackendRepr::Memory` aggregate, in bytes, that may be passed in registers.
+    #[inline]
+    pub fn max_aggregate_bytes(&self) -> u64 {
+        if self.agg16 { 16 } else { 8 }
+    }
 }
 
 impl HasDataLayout for TargetDataLayout {

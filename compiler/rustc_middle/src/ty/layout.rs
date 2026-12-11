@@ -621,6 +621,15 @@ impl<'tcx> HasDataLayout for TyCtxt<'tcx> {
     fn data_layout(&self) -> &TargetDataLayout {
         &self.data_layout
     }
+
+    #[inline]
+    fn rust_abi_opt(&self) -> rustc_abi::RustAbiOpt {
+        // The values were validated when the option was parsed.
+        rustc_abi::RustAbiOpt::from_flags(
+            self.sess.opts.unstable_opts.rust_abi_opt.iter().map(String::as_str),
+        )
+        .unwrap_or_default()
+    }
 }
 
 impl<'tcx> HasTargetSpec for TyCtxt<'tcx> {
@@ -650,6 +659,11 @@ impl<'tcx> HasDataLayout for TyCtxtAt<'tcx> {
     fn data_layout(&self) -> &TargetDataLayout {
         &self.data_layout
     }
+
+    #[inline]
+    fn rust_abi_opt(&self) -> rustc_abi::RustAbiOpt {
+        self.tcx.rust_abi_opt()
+    }
 }
 
 impl<'tcx> HasTargetSpec for TyCtxtAt<'tcx> {
@@ -674,6 +688,10 @@ impl<'tcx> HasTypingEnv<'tcx> for LayoutCx<'tcx> {
 impl<'tcx> HasDataLayout for LayoutCx<'tcx> {
     fn data_layout(&self) -> &TargetDataLayout {
         self.calc.cx.data_layout()
+    }
+
+    fn rust_abi_opt(&self) -> rustc_abi::RustAbiOpt {
+        self.calc.cx.rust_abi_opt()
     }
 }
 

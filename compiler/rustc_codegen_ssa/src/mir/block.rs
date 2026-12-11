@@ -2670,6 +2670,11 @@ pub fn can_direct_cast_mem<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
     layout_size: Size,
 ) -> bool {
     cast.size(bx) <= layout_size
+        // `load_cast` and `store_cast` only touch the first `unaligned_size` bytes of these cast
+        // types. `-Zrust-abi-opt` produces many such casts (e.g. `{ i64, i32 }` for `[u32; 3]`).
+        || (bx.tcx().rust_abi_opt().any_enabled()
+            && cast.unaligned_size(bx) <= layout_size
+            && (cast.rest_offset.is_some() || cast_target_elements(cast).is_some()))
 }
 
 /// Returns the `(offset, reg)` of each element of the LLVM struct type produced for `cast`, if
