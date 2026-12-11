@@ -1,8 +1,9 @@
 //@ run-pass
-//@ revisions: discr_only all_opt0 all_opt3
+//@ revisions: discr_only all_opt0 all_opt3 lean
 //@[discr_only] compile-flags: -Zrust-abi-opt=discr-reg -Copt-level=0
 //@[all_opt0] compile-flags: -Zrust-abi-opt=regs24,discr-reg -Copt-level=0
 //@[all_opt3] compile-flags: -Zrust-abi-opt=regs24,discr-reg -Copt-level=3
+//@[lean] compile-flags: -Zrust-abi-opt=lean -Copt-level=3
 
 // Checks that enums passed without their padding under `-Zrust-abi-opt=discr-reg` arrive intact,
 // including their tags, through direct and `fn` pointer calls. Only local functions are called

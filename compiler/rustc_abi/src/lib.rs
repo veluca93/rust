@@ -846,6 +846,13 @@ impl RustAbiOpt {
                         opt.regs24 = true;
                     }
                     "discr-reg" => opt.discr_reg = true,
+                    // The combination recommended by the experiments in
+                    // devtools/rust/g3doc/rust_abi_experiments.md.
+                    "lean" => {
+                        opt.agg16 = true;
+                        opt.regs24 = true;
+                        opt.discr_reg = true;
+                    }
                     other => return Err(format!("unknown `-Zrust-abi-opt` option `{other}`")),
                 }
             }
