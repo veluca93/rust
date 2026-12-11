@@ -614,7 +614,7 @@ fn fn_abi_new_uncached<'tcx>(
             sig.abi(),
         ),
     };
-    fn_abi_adjust_for_abi(cx, &mut fn_abi, sig.abi());
+    fn_abi_adjust_for_abi(cx, &mut fn_abi, sig.abi(), instance);
     debug!("fn_abi_new_uncached = {:?}", fn_abi);
     fn_abi_sanity_check(cx, &fn_abi, sig.abi());
     Ok(tcx.arena.alloc(fn_abi))
@@ -625,6 +625,7 @@ fn fn_abi_adjust_for_abi<'tcx>(
     cx: &LayoutCx<'tcx>,
     fn_abi: &mut FnAbi<'tcx, Ty<'tcx>>,
     abi: ExternAbi,
+    instance: Option<ty::Instance<'tcx>>,
 ) {
     assert_ne!(
         abi,
@@ -633,9 +634,35 @@ fn fn_abi_adjust_for_abi<'tcx>(
     );
 
     if abi.is_rustic_abi() {
-        fn_abi.adjust_for_rust_abi(cx);
+        fn_abi.adjust_for_rust_abi(cx, callee_simd_bits(cx.tcx(), instance));
     } else {
         fn_abi.adjust_for_foreign_abi(cx, abi);
+    }
+}
+
+/// The widest SIMD vector, in bits, that the target features of `instance` (including those
+/// enabled for the whole crate) support. This is only used by `-Zrust-abi-opt=wide-simd`.
+fn callee_simd_bits<'tcx>(tcx: TyCtxt<'tcx>, instance: Option<ty::Instance<'tcx>>) -> u64 {
+    if !rustc_abi::HasDataLayout::rust_abi_opt(&tcx).wide_simd {
+        return 128;
+    }
+    let Some(ty::Instance { def: InstanceKind::Item(def_id), .. }) = instance else {
+        return 128;
+    };
+    if !tcx.def_kind(def_id).has_codegen_attrs() {
+        return 128;
+    }
+    let fn_features = &tcx.codegen_fn_attrs(def_id).target_features;
+    let has = |feature: rustc_span::Symbol| {
+        tcx.sess.internal_target_features.contains(&feature)
+            || fn_features.iter().any(|f| f.name == feature)
+    };
+    if has(rustc_span::sym::avx512f) {
+        512
+    } else if has(rustc_span::sym::avx) {
+        256
+    } else {
+        128
     }
 }
 

@@ -813,7 +813,10 @@ impl<'a, Ty> FnAbi<'a, Ty> {
         }
     }
 
-    pub fn adjust_for_rust_abi<C>(&mut self, cx: &C)
+    /// `callee_simd_bits` is the widest SIMD vector the callee's own target features support
+    /// (128 if the callee is not known, e.g. for calls through function pointers). It must be
+    /// the same for the definition of a function and all calls to it.
+    pub fn adjust_for_rust_abi<C>(&mut self, cx: &C, callee_simd_bits: u64)
     where
         Ty: TyAbiInterface<'a, C> + Copy,
         C: HasDataLayout + HasTargetSpec,
@@ -828,6 +831,14 @@ impl<'a, Ty> FnAbi<'a, Ty> {
             _ => {}
         };
 
+        // `-Zrust-abi-opt` is only implemented for the x86_64 and aarch64 hard-float conventions.
+        let opt = cx.rust_abi_opt();
+        let abi_opt = opt.any_enabled()
+            && matches!(spec.arch, Arch::X86_64 | Arch::AArch64)
+            && spec.rustc_abi != Some(RustcAbi::Softfloat)
+            && matches!(self.conv, CanonAbi::Rust | CanonAbi::RustCold);
+        let max_simd_bits = max_direct_simd_bits(spec, opt).min(callee_simd_bits.max(128));
+
         // Decides whether we can pass the given SIMD argument via `PassMode::Direct`.
         // May only return `true` if the target will always pass those arguments the same way,
         // no matter what the user does with `-Ctarget-feature`! In other words, whatever
@@ -839,7 +850,10 @@ impl<'a, Ty> FnAbi<'a, Ty> {
             Arch::X86 if spec.rustc_abi == Some(RustcAbi::X86Sse2) => arg.layout.size.bits() <= 128,
             Arch::X86_64 if spec.rustc_abi != Some(RustcAbi::Softfloat) => {
                 // x86-64 non-softfloat targets all require SSE2 so we can use SSE registers.
-                arg.layout.size.bits() <= 128
+                // `-Zrust-abi-opt=wide-simd` also passes wider vectors directly when the callee
+                // enables the features for them (see `callee_simd_bits`).
+                let max_bits = if abi_opt { max_simd_bits } else { 128 };
+                arg.layout.size.bits() <= max_bits
             }
             Arch::AArch64 if spec.rustc_abi != Some(RustcAbi::Softfloat) => {
                 // aarch64 non-softfloat targets all require Neon
@@ -848,12 +862,6 @@ impl<'a, Ty> FnAbi<'a, Ty> {
             _ => false,
         };
 
-        // `-Zrust-abi-opt` is only implemented for the x86_64 and aarch64 hard-float conventions.
-        let opt = cx.rust_abi_opt();
-        let abi_opt = opt.any_enabled()
-            && matches!(spec.arch, Arch::X86_64 | Arch::AArch64)
-            && spec.rustc_abi != Some(RustcAbi::Softfloat)
-            && matches!(self.conv, CanonAbi::Rust | CanonAbi::RustCold);
         let ptr_size = Primitive::Pointer(AddressSpace::ZERO).size(cx);
         let max_agg_size = if abi_opt {
             Size::from_bytes(opt.max_aggregate_bytes()).max(ptr_size)
@@ -917,7 +925,14 @@ impl<'a, Ty> FnAbi<'a, Ty> {
                     BackendRepr::SimdVector { .. } | BackendRepr::SimdScalableVector { .. }
                 )
                 && !(abi_opt
-                    && fits_rust_abi_opt_return_regs(cx, arg.layout, opt, &budget, max_ret_agg_size))
+                    && fits_rust_abi_opt_return_regs(
+                        cx,
+                        arg.layout,
+                        opt,
+                        &budget,
+                        max_ret_agg_size,
+                        max_simd_bits,
+                    ))
             {
                 // Return values larger than 2 registers using a return area
                 // pointer. LLVM and Cranelift disagree about how to return
@@ -998,6 +1013,7 @@ impl<'a, Ty> FnAbi<'a, Ty> {
                             is_ret,
                             regs.int,
                             if is_ret { max_ret_agg_size } else { max_agg_size },
+                            max_simd_bits,
                         );
                         match classified {
                             Some((cast, needed_int, needed_fp))
@@ -1060,6 +1076,7 @@ fn fits_rust_abi_opt_return_regs<'a, Ty, C>(
     opt: RustAbiOpt,
     budget: &RegBudget,
     max_ret_agg_size: Size,
+    max_simd_bits: u64,
 ) -> bool
 where
     Ty: TyAbiInterface<'a, C> + Copy,
@@ -1069,7 +1086,7 @@ where
         BackendRepr::Memory { .. } => {
             layout.size <= max_ret_agg_size
                 || (opt.discr_reg && try_pack_enum_discr_reg(cx, layout).is_some())
-                || (opt.hva && vector_aggregate_len(cx, layout).is_some())
+                || (opt.hva && vector_aggregate_len(cx, layout, max_simd_bits).is_some())
         }
         BackendRepr::ScalarPair { a, b, .. } => {
             let regs = |s: Scalar| match s.primitive() {
@@ -1091,30 +1108,70 @@ where
     }
 }
 
-/// For `-Zrust-abi-opt=hva`: if `layout` consists only of 128-bit SIMD vectors (possibly nested
-/// in arrays, structs and tuples) with no padding, returns how many there are, up to 8.
-fn vector_aggregate_len<'a, Ty, C>(cx: &C, layout: TyAndLayout<'a, Ty>) -> Option<usize>
+/// The widest SIMD vector, in bits, that the Rust ABI passes in a single vector register.
+fn max_direct_simd_bits(spec: &crate::spec::Target, opt: RustAbiOpt) -> u64 {
+    if opt.wide_simd && effective_rust_abi_conv(spec, opt) == RustAbiConv::Elastic {
+        512
+    } else {
+        128
+    }
+}
+
+/// For `-Zrust-abi-opt=hva`: if `layout` consists only of SIMD vectors of a single size of at
+/// most `max_vector_bits` (possibly nested in arrays, structs and tuples) with no padding,
+/// returns how many there are (up to 8) and their size in bytes.
+fn vector_aggregate_len<'a, Ty, C>(
+    cx: &C,
+    layout: TyAndLayout<'a, Ty>,
+    max_vector_bits: u64,
+) -> Option<(usize, u64)>
 where
     Ty: TyAbiInterface<'a, C> + Copy,
     C: HasDataLayout,
 {
     const MAX_VECTORS: u64 = 8;
     let bytes = layout.size.bytes();
+    // The size of the vectors is that of the first one found.
+    fn first_vector<'a, Ty, C>(cx: &C, layout: TyAndLayout<'a, Ty>) -> Option<u64>
+    where
+        Ty: TyAbiInterface<'a, C> + Copy,
+        C: HasDataLayout,
+    {
+        match (layout.backend_repr, &layout.fields) {
+            (BackendRepr::SimdVector { .. }, _) => Some(layout.size.bytes()),
+            (_, FieldsShape::Array { count, .. }) if *count > 0 => {
+                first_vector(cx, layout.field(cx, 0))
+            }
+            (_, FieldsShape::Arbitrary { .. }) => {
+                (0..layout.fields.count()).find_map(|i| first_vector(cx, layout.field(cx, i)))
+            }
+            _ => None,
+        }
+    }
     if !layout.is_sized()
         || bytes == 0
         || !bytes.is_multiple_of(16)
-        || bytes / 16 > MAX_VECTORS
-        || layout.align.abi.bytes() < 16
+        || bytes > 64 * MAX_VECTORS
         || !matches!(layout.variants, Variants::Single { .. })
     {
         return None;
     }
-    // Every byte of the value must be covered by exactly one 16-byte vector field at a 16-byte
-    // aligned offset.
+    let vec_bytes = first_vector(cx, layout)?;
+    if !(vec_bytes == 16 || vec_bytes == 32 || vec_bytes == 64)
+        || vec_bytes * 8 > max_vector_bits
+        || !bytes.is_multiple_of(vec_bytes)
+        || bytes / vec_bytes > MAX_VECTORS
+        || layout.align.abi.bytes() < vec_bytes.min(16)
+    {
+        return None;
+    }
+    // Every byte of the value must be covered by exactly one vector field at an offset that is a
+    // multiple of its size.
     fn visit<'a, Ty, C>(
         cx: &C,
         layout: TyAndLayout<'a, Ty>,
         off: Size,
+        vec_bytes: u64,
         covered: &mut [bool; MAX_VECTORS as usize],
     ) -> bool
     where
@@ -1129,10 +1186,10 @@ where
         }
         match layout.backend_repr {
             BackendRepr::SimdVector { .. } => {
-                if layout.size.bytes() != 16 || !off.bytes().is_multiple_of(16) {
+                if layout.size.bytes() != vec_bytes || !off.bytes().is_multiple_of(vec_bytes) {
                     return false;
                 }
-                let idx = (off.bytes() / 16) as usize;
+                let idx = (off.bytes() / vec_bytes) as usize;
                 if idx >= covered.len() || covered[idx] {
                     return false;
                 }
@@ -1142,18 +1199,26 @@ where
             BackendRepr::Memory { .. } | BackendRepr::ScalarPair { .. } => match layout.fields {
                 FieldsShape::Array { stride, count } => {
                     let elem = layout.field(cx, 0);
-                    (0..count).all(|i| visit(cx, elem, off + stride * i, covered))
+                    (0..count).all(|i| visit(cx, elem, off + stride * i, vec_bytes, covered))
                 }
-                FieldsShape::Arbitrary { .. } => (0..layout.fields.count())
-                    .all(|i| visit(cx, layout.field(cx, i), off + layout.fields.offset(i), covered)),
+                FieldsShape::Arbitrary { .. } => (0..layout.fields.count()).all(|i| {
+                    visit(
+                        cx,
+                        layout.field(cx, i),
+                        off + layout.fields.offset(i),
+                        vec_bytes,
+                        covered,
+                    )
+                }),
                 FieldsShape::Primitive | FieldsShape::Union(_) => false,
             },
             _ => false,
         }
     }
     let mut covered = [false; MAX_VECTORS as usize];
-    let n = (bytes / 16) as usize;
-    (visit(cx, layout, Size::ZERO, &mut covered) && covered[..n].iter().all(|&c| c)).then_some(n)
+    let n = (bytes / vec_bytes) as usize;
+    (visit(cx, layout, Size::ZERO, vec_bytes, &mut covered) && covered[..n].iter().all(|&c| c))
+        .then_some((n, vec_bytes))
 }
 
 /// Argument registers still available while assigning `-Zrust-abi-opt` argument passing modes.
@@ -1242,6 +1307,7 @@ fn classify_rust_abi_aggregate<'a, Ty, C>(
     is_ret: bool,
     avail_int_regs: usize,
     max_agg_size: Size,
+    max_simd_bits: u64,
 ) -> Option<(CastTarget, usize, usize)>
 where
     Ty: TyAbiInterface<'a, C> + Copy,
@@ -1253,13 +1319,14 @@ where
     // size limits for other aggregates.
     if opt.hva
         && matches!(cx.target_spec().arch, Arch::X86_64 | Arch::AArch64)
-        && let Some(n) = vector_aggregate_len(cx, layout)
+        && let Some((n, vec_bytes)) = vector_aggregate_len(cx, layout, max_simd_bits)
     {
         if is_ret && n > budget.ret_vec {
             return None;
         }
         let hint_vector_elem = Primitive::Int(rustc_abi::Integer::I64, false);
-        let unit = Reg { kind: RegKind::Vector { hint_vector_elem }, size: Size::from_bytes(16) };
+        let unit =
+            Reg { kind: RegKind::Vector { hint_vector_elem }, size: Size::from_bytes(vec_bytes) };
         let cast = CastTarget::from(Uniform::new(unit, size));
         return Some((cast, 0, n));
     }
@@ -1385,7 +1452,8 @@ where
     if !matches!(total_bytes, 24 | 32) || layout.align.abi.bytes() < 4 {
         return None;
     }
-    let Variants::Multiple { tag_encoding: TagEncoding::Direct, ref variants, .. } = layout.variants
+    let Variants::Multiple { tag_encoding: TagEncoding::Direct, ref variants, .. } =
+        layout.variants
     else {
         return None;
     };
@@ -1627,7 +1695,8 @@ where
         }
         if let FieldsShape::Array { count, .. } = layout.fields {
             let elem = layout.field(cx, 0);
-            return count > 0 && has_unaligned_or_straddling_sublayout(cx, elem, off, variant_budget);
+            return count > 0
+                && has_unaligned_or_straddling_sublayout(cx, elem, off, variant_budget);
         }
         if !matches!(layout.fields, FieldsShape::Union(_)) {
             return false;

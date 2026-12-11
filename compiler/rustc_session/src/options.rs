@@ -847,7 +847,7 @@ mod desc {
     pub(crate) const parse_opt_comma_list: &str = parse_comma_list;
     pub(crate) const parse_rust_abi_opt: &str =
         "a comma-separated list of: `none`, `agg16`, `regs24`, `regs32`, `ret64`, `hva`, `discr-reg`, \
-        `regcall`, `elastic`, `lean`";
+        `regcall`, `elastic`, `wide-simd`, `lean`";
     pub(crate) const parse_number: &str = "a number";
     pub(crate) const parse_opt_number: &str = parse_number;
     pub(crate) const parse_frame_pointer: &str = "one of `true`/`yes`/`on`, `false`/`no`/`off`, or (with -Zunstable-options) `non-leaf` or `always`";

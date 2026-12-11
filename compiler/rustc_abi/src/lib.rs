@@ -837,6 +837,11 @@ pub struct RustAbiOpt {
     /// Passes and returns aggregates made only of up to 8 128-bit SIMD vectors in one vector
     /// register per element.
     pub hva: bool,
+    /// Passes 256- and 512-bit SIMD vectors (and `hva` aggregates of them) in vector registers
+    /// instead of by reference, for functions whose own target features support them. Only
+    /// takes effect with `elastic`. Calls through function pointers and `dyn` methods still
+    /// pass them by reference, so taking a pointer to such a function is not supported.
+    pub wide_simd: bool,
     /// The backend calling convention used for `extern "Rust"` functions.
     pub conv: RustAbiConv,
 }
@@ -861,8 +866,9 @@ impl RustAbiOpt {
         let mut opt = Self::default();
         let set_conv = |opt: &mut Self, conv: RustAbiConv| {
             if opt.conv != RustAbiConv::Default && opt.conv != conv {
-                return Err("`-Zrust-abi-opt` options `regcall` and `elastic` are exclusive"
-                    .to_string());
+                return Err(
+                    "`-Zrust-abi-opt` options `regcall` and `elastic` are exclusive".to_string()
+                );
             }
             opt.conv = conv;
             Ok(())
@@ -884,6 +890,7 @@ impl RustAbiOpt {
                     }
                     "ret64" => opt.ret64 = true,
                     "hva" => opt.hva = true,
+                    "wide-simd" => opt.wide_simd = true,
                     "regcall" => set_conv(&mut opt, RustAbiConv::RegCall)?,
                     "elastic" => set_conv(&mut opt, RustAbiConv::Elastic)?,
                     "discr-reg" => opt.discr_reg = true,
@@ -909,6 +916,7 @@ impl RustAbiOpt {
             || self.regs32
             || self.ret64
             || self.hva
+            || self.wide_simd
             || self.conv != RustAbiConv::Default
     }
 
