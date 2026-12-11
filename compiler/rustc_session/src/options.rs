@@ -845,7 +845,8 @@ mod desc {
     pub(crate) const parse_offload: &str = "a comma separated list of settings: `Host=<Absolute-Path>`, `HostMetadata=<Absolute-Path>`, `Device` (empty manifest) or `Device=<Absolute-Path>`, `Test`";
     pub(crate) const parse_comma_list: &str = "a comma-separated list of strings";
     pub(crate) const parse_opt_comma_list: &str = parse_comma_list;
-    pub(crate) const parse_rust_abi_opt: &str = "a comma-separated list of: `none`, `agg16`";
+    pub(crate) const parse_rust_abi_opt: &str =
+        "a comma-separated list of: `none`, `agg16`, `regs24`";
     pub(crate) const parse_number: &str = "a number";
     pub(crate) const parse_opt_number: &str = parse_number;
     pub(crate) const parse_frame_pointer: &str = "one of `true`/`yes`/`on`, `false`/`no`/`off`, or (with -Zunstable-options) `non-leaf` or `always`";

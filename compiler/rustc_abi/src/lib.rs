@@ -821,6 +821,10 @@ pub struct RustAbiOpt {
     /// Pass and return `BackendRepr::Memory` aggregates of up to 16 bytes in up to two
     /// registers (`PassMode::Cast`) instead of by reference.
     pub agg16: bool,
+    /// Extends `agg16` to aggregates of up to 24 bytes (three registers, e.g. `Vec<T>` and
+    /// `String`), and returns `ScalarPair`s that need three registers (e.g. `Option<u128>`) in
+    /// registers instead of through a return area pointer.
+    pub regs24: bool,
 }
 
 impl RustAbiOpt {
@@ -833,6 +837,10 @@ impl RustAbiOpt {
                     // The default convention; useful for overriding a build-wide setting.
                     "none" => {}
                     "agg16" => opt.agg16 = true,
+                    "regs24" => {
+                        opt.agg16 = true;
+                        opt.regs24 = true;
+                    }
                     other => return Err(format!("unknown `-Zrust-abi-opt` option `{other}`")),
                 }
             }
@@ -842,13 +850,19 @@ impl RustAbiOpt {
 
     #[inline]
     pub fn any_enabled(&self) -> bool {
-        self.agg16
+        self.agg16 || self.regs24
     }
 
     /// The largest `BackendRepr::Memory` aggregate, in bytes, that may be passed in registers.
     #[inline]
     pub fn max_aggregate_bytes(&self) -> u64 {
-        if self.agg16 { 16 } else { 8 }
+        if self.regs24 {
+            24
+        } else if self.agg16 {
+            16
+        } else {
+            8
+        }
     }
 }
 

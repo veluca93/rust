@@ -3,7 +3,7 @@ use std::{fmt, iter};
 use arrayvec::ArrayVec;
 use rustc_abi::{
     AddressSpace, Align, BackendRepr, CanonAbi, ExternAbi, FieldsShape, HasDataLayout, Primitive,
-    Reg, RegKind, Scalar, Size, TyAbiInterface, TyAndLayout, Variants,
+    Reg, RegKind, RustAbiOpt, Scalar, Size, TyAbiInterface, TyAndLayout, Variants,
 };
 use rustc_macros::StableHash;
 
@@ -873,11 +873,12 @@ impl<'a, Ty> FnAbi<'a, Ty> {
             }
 
             if arg_idx.is_none()
-                && arg.layout.size > Primitive::Pointer(AddressSpace::ZERO).size(cx) * 2
+                && arg.layout.size > ptr_size * 2
                 && !matches!(
                     arg.layout.backend_repr,
                     BackendRepr::SimdVector { .. } | BackendRepr::SimdScalableVector { .. }
                 )
+                && !(abi_opt && fits_rust_abi_opt_return_regs(cx, arg.layout, opt, max_agg_size))
             {
                 // Return values larger than 2 registers using a return area
                 // pointer. LLVM and Cranelift disagree about how to return
@@ -1000,6 +1001,46 @@ impl<'a, Ty> FnAbi<'a, Ty> {
                 _ => {}
             }
         }
+    }
+}
+
+/// Returns whether a return value larger than two registers may still be returned in registers
+/// under `-Zrust-abi-opt`. `BackendRepr::Memory` values are classified later.
+fn fits_rust_abi_opt_return_regs<'a, Ty, C>(
+    cx: &C,
+    layout: TyAndLayout<'a, Ty>,
+    opt: RustAbiOpt,
+    max_agg_size: Size,
+) -> bool
+where
+    Ty: TyAbiInterface<'a, C> + Copy,
+    C: HasDataLayout + HasTargetSpec,
+{
+    match layout.backend_repr {
+        BackendRepr::Memory { .. } => layout.size <= max_agg_size,
+        BackendRepr::ScalarPair { a, b, .. } => {
+            let regs = |s: Scalar| match s.primitive() {
+                Primitive::Float(_) => (0, 1),
+                Primitive::Int(..) | Primitive::Pointer(_) => {
+                    (s.size(cx).bytes().div_ceil(8) as usize, 0)
+                }
+            };
+            let (int_a, fp_a) = regs(a);
+            let (int_b, fp_b) = regs(b);
+            let (needed_int, needed_fp) = (int_a + int_b, fp_a + fp_b);
+            let max_regs = (opt.max_aggregate_bytes() / 8).max(2) as usize;
+            // x86_64 returns in `%rax`, `%rdx`, `%rcx` and `%xmm0`, `%xmm1`; aarch64 in `x0..x7`
+            // and `v0..v7`.
+            let (max_ret_int, max_ret_fp) = match cx.target_spec().arch {
+                Arch::X86_64 => (3, 2),
+                Arch::AArch64 => (8, 8),
+                _ => (2, 2),
+            };
+            needed_int + needed_fp <= max_regs
+                && needed_int <= max_ret_int
+                && needed_fp <= max_ret_fp
+        }
+        _ => false,
     }
 }
 
