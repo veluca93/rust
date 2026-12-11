@@ -3,8 +3,8 @@ use std::{fmt, iter};
 use arrayvec::ArrayVec;
 use rustc_abi::{
     AddressSpace, Align, BackendRepr, CanonAbi, Endian, ExternAbi, FieldsShape, HasDataLayout,
-    Primitive, Reg, RegKind, RustAbiOpt, Scalar, Size, TagEncoding, TyAbiInterface, TyAndLayout,
-    Variants,
+    Primitive, Reg, RegKind, RustAbiConv, RustAbiOpt, Scalar, Size, TagEncoding, TyAbiInterface,
+    TyAndLayout, Variants,
 };
 use rustc_macros::StableHash;
 
@@ -860,11 +860,17 @@ impl<'a, Ty> FnAbi<'a, Ty> {
         } else {
             ptr_size
         };
+        let max_ret_agg_size = if abi_opt {
+            Size::from_bytes(opt.max_ret_aggregate_bytes()).max(ptr_size)
+        } else {
+            ptr_size
+        };
+        let budget = RegBudget::new(spec, opt);
         // Under `-Zrust-abi-opt`, an aggregate argument is only passed in registers if all of its
         // registers are still available, so that it is never split between registers and the
         // stack. The return value is visited first because on x86_64 an indirect return consumes
         // an integer argument register for the return area pointer.
-        let mut regs = ArgRegs::new(&spec.arch);
+        let mut regs = ArgRegs::new(&budget);
 
         for (arg_idx, arg) in iter::once((None, &mut self.ret))
             .chain(self.args.iter_mut().enumerate().map(|(idx, arg)| (Some(idx), arg)))
@@ -910,7 +916,8 @@ impl<'a, Ty> FnAbi<'a, Ty> {
                     arg.layout.backend_repr,
                     BackendRepr::SimdVector { .. } | BackendRepr::SimdScalableVector { .. }
                 )
-                && !(abi_opt && fits_rust_abi_opt_return_regs(cx, arg.layout, opt, max_agg_size))
+                && !(abi_opt
+                    && fits_rust_abi_opt_return_regs(cx, arg.layout, opt, &budget, max_ret_agg_size))
             {
                 // Return values larger than 2 registers using a return area
                 // pointer. LLVM and Cranelift disagree about how to return
@@ -987,9 +994,10 @@ impl<'a, Ty> FnAbi<'a, Ty> {
                             cx,
                             arg.layout,
                             opt,
+                            &budget,
                             is_ret,
                             regs.int,
-                            max_agg_size,
+                            if is_ret { max_ret_agg_size } else { max_agg_size },
                         );
                         match classified {
                             Some((cast, needed_int, needed_fp))
@@ -1050,7 +1058,8 @@ fn fits_rust_abi_opt_return_regs<'a, Ty, C>(
     cx: &C,
     layout: TyAndLayout<'a, Ty>,
     opt: RustAbiOpt,
-    max_agg_size: Size,
+    budget: &RegBudget,
+    max_ret_agg_size: Size,
 ) -> bool
 where
     Ty: TyAbiInterface<'a, C> + Copy,
@@ -1058,8 +1067,9 @@ where
 {
     match layout.backend_repr {
         BackendRepr::Memory { .. } => {
-            layout.size <= max_agg_size
+            layout.size <= max_ret_agg_size
                 || (opt.discr_reg && try_pack_enum_discr_reg(cx, layout).is_some())
+                || (opt.hva && vector_aggregate_len(cx, layout).is_some())
         }
         BackendRepr::ScalarPair { a, b, .. } => {
             let regs = |s: Scalar| match s.primitive() {
@@ -1072,20 +1082,78 @@ where
             let (int_b, fp_b) = regs(b);
             let (needed_int, needed_fp) = (int_a + int_b, fp_a + fp_b);
             let min_regs = if opt.discr_reg { 3 } else { 2 };
-            let max_regs = (opt.max_aggregate_bytes() / 8).max(min_regs) as usize;
-            // x86_64 returns in `%rax`, `%rdx`, `%rcx` and `%xmm0`, `%xmm1`; aarch64 in `x0..x7`
-            // and `v0..v7`.
-            let (max_ret_int, max_ret_fp) = match cx.target_spec().arch {
-                Arch::X86_64 => (3, 2),
-                Arch::AArch64 => (8, 8),
-                _ => (2, 2),
-            };
+            let max_regs = (opt.max_ret_aggregate_bytes() / 8).max(min_regs) as usize;
             needed_int + needed_fp <= max_regs
-                && needed_int <= max_ret_int
-                && needed_fp <= max_ret_fp
+                && needed_int <= budget.ret_int
+                && needed_fp <= budget.ret_fp
         }
         _ => false,
     }
+}
+
+/// For `-Zrust-abi-opt=hva`: if `layout` consists only of 128-bit SIMD vectors (possibly nested
+/// in arrays, structs and tuples) with no padding, returns how many there are, up to 8.
+fn vector_aggregate_len<'a, Ty, C>(cx: &C, layout: TyAndLayout<'a, Ty>) -> Option<usize>
+where
+    Ty: TyAbiInterface<'a, C> + Copy,
+    C: HasDataLayout,
+{
+    const MAX_VECTORS: u64 = 8;
+    let bytes = layout.size.bytes();
+    if !layout.is_sized()
+        || bytes == 0
+        || !bytes.is_multiple_of(16)
+        || bytes / 16 > MAX_VECTORS
+        || layout.align.abi.bytes() < 16
+        || !matches!(layout.variants, Variants::Single { .. })
+    {
+        return None;
+    }
+    // Every byte of the value must be covered by exactly one 16-byte vector field at a 16-byte
+    // aligned offset.
+    fn visit<'a, Ty, C>(
+        cx: &C,
+        layout: TyAndLayout<'a, Ty>,
+        off: Size,
+        covered: &mut [bool; MAX_VECTORS as usize],
+    ) -> bool
+    where
+        Ty: TyAbiInterface<'a, C> + Copy,
+        C: HasDataLayout,
+    {
+        if layout.is_zst() {
+            return true;
+        }
+        if !matches!(layout.variants, Variants::Single { .. }) {
+            return false;
+        }
+        match layout.backend_repr {
+            BackendRepr::SimdVector { .. } => {
+                if layout.size.bytes() != 16 || !off.bytes().is_multiple_of(16) {
+                    return false;
+                }
+                let idx = (off.bytes() / 16) as usize;
+                if idx >= covered.len() || covered[idx] {
+                    return false;
+                }
+                covered[idx] = true;
+                true
+            }
+            BackendRepr::Memory { .. } | BackendRepr::ScalarPair { .. } => match layout.fields {
+                FieldsShape::Array { stride, count } => {
+                    let elem = layout.field(cx, 0);
+                    (0..count).all(|i| visit(cx, elem, off + stride * i, covered))
+                }
+                FieldsShape::Arbitrary { .. } => (0..layout.fields.count())
+                    .all(|i| visit(cx, layout.field(cx, i), off + layout.fields.offset(i), covered)),
+                FieldsShape::Primitive | FieldsShape::Union(_) => false,
+            },
+            _ => false,
+        }
+    }
+    let mut covered = [false; MAX_VECTORS as usize];
+    let n = (bytes / 16) as usize;
+    (visit(cx, layout, Size::ZERO, &mut covered) && covered[..n].iter().all(|&c| c)).then_some(n)
 }
 
 /// Argument registers still available while assigning `-Zrust-abi-opt` argument passing modes.
@@ -1094,14 +1162,47 @@ struct ArgRegs {
     fp: usize,
 }
 
-impl ArgRegs {
-    fn new(arch: &Arch) -> Self {
-        let int = match arch {
-            Arch::X86_64 => 6,
-            Arch::AArch64 => 8,
-            _ => 0,
+/// Returns the backend calling convention that `-Zrust-abi-opt` selects for `extern "Rust"`
+/// functions on this target. `regcall` and `elastic` only take effect on x86_64 SysV targets.
+pub fn effective_rust_abi_conv(spec: &crate::spec::Target, opt: RustAbiOpt) -> RustAbiConv {
+    let sysv64 = spec.arch == Arch::X86_64
+        && spec.os == crate::spec::Os::Linux
+        && spec.rustc_abi != Some(RustcAbi::Softfloat);
+    if sysv64 { opt.conv } else { RustAbiConv::Default }
+}
+
+/// The registers available to `-Zrust-abi-opt` for passing (`arg_*`) and returning (`ret_*`)
+/// values. `ret_vec` is the number of 128-bit vectors that can be returned in registers, which
+/// differs from `ret_fp` for the x86_64 C convention.
+struct RegBudget {
+    arg_int: usize,
+    arg_fp: usize,
+    ret_int: usize,
+    ret_fp: usize,
+    ret_vec: usize,
+}
+
+impl RegBudget {
+    fn new(spec: &crate::spec::Target, opt: RustAbiOpt) -> Self {
+        let (arg_int, arg_fp, ret_int, ret_fp, ret_vec) = match spec.arch {
+            Arch::X86_64 => match effective_rust_abi_conv(spec, opt) {
+                // `%rdi..%r9`, `%xmm0..%xmm7`; returns in `%rax, %rdx, %rcx`, scalars in
+                // `%xmm0, %xmm1` and vectors in `%xmm0..%xmm3`.
+                RustAbiConv::Default => (6, 8, 3, 2, 4),
+                RustAbiConv::RegCall => (11, 16, 11, 16, 16),
+                RustAbiConv::Elastic => (10, 16, 13, 16, 16),
+            },
+            // `x0..x7` and `v0..v7` for both arguments and return values.
+            Arch::AArch64 => (8, 8, 8, 8, 8),
+            _ => (0, 8, 2, 2, 2),
         };
-        ArgRegs { int, fp: 8 }
+        RegBudget { arg_int, arg_fp, ret_int, ret_fp, ret_vec }
+    }
+}
+
+impl ArgRegs {
+    fn new(budget: &RegBudget) -> Self {
+        ArgRegs { int: budget.arg_int, fp: budget.arg_fp }
     }
 
     fn take_scalar<C: HasDataLayout>(&mut self, cx: &C, scalar: Scalar) {
@@ -1137,6 +1238,7 @@ fn classify_rust_abi_aggregate<'a, Ty, C>(
     cx: &C,
     layout: TyAndLayout<'a, Ty>,
     opt: RustAbiOpt,
+    budget: &RegBudget,
     is_ret: bool,
     avail_int_regs: usize,
     max_agg_size: Size,
@@ -1147,6 +1249,20 @@ where
 {
     let size = layout.size;
     let bytes = size.bytes();
+    // Aggregates of 128-bit vectors use one vector register per element, independently of the
+    // size limits for other aggregates.
+    if opt.hva
+        && matches!(cx.target_spec().arch, Arch::X86_64 | Arch::AArch64)
+        && let Some(n) = vector_aggregate_len(cx, layout)
+    {
+        if is_ret && n > budget.ret_vec {
+            return None;
+        }
+        let hint_vector_elem = Primitive::Int(rustc_abi::Integer::I64, false);
+        let unit = Reg { kind: RegKind::Vector { hint_vector_elem }, size: Size::from_bytes(16) };
+        let cast = CastTarget::from(Uniform::new(unit, size));
+        return Some((cast, 0, n));
+    }
     let max_bytes = if opt.discr_reg { max_agg_size.bytes().max(32) } else { max_agg_size.bytes() };
     // Byte buffers with low alignment are left in memory: loading them into registers needs
     // unaligned or partial loads that cost more than passing a pointer.
@@ -1205,13 +1321,12 @@ where
             Some((int_cast_target(size), n, 0))
         }
         Arch::X86_64 => {
-            let mut classes = [None; 4];
+            let mut classes = [None; 8];
             let mut variant_budget = 8;
-            classify_eightbytes(cx, layout, &mut classes, Size::ZERO, &mut variant_budget).ok()?;
+            classify_eightbytes(cx, layout, opt, &mut classes, Size::ZERO, &mut variant_budget)
+                .ok()?;
 
-            // x86_64 returns values in up to three integer registers (`%rax`, `%rdx`, `%rcx`) and
-            // two SSE registers (`%xmm0`, `%xmm1`).
-            let (max_ret_int, max_ret_sse) = (3, 2);
+            let (max_ret_int, max_ret_sse) = (budget.ret_int, budget.ret_fp);
             let mut needed_int = 0usize;
             let mut needed_sse = 0usize;
             for class in &mut classes[..n] {
@@ -1551,12 +1666,13 @@ enum EightbyteClass {
 }
 
 /// Merges the register classes of the scalars in `layout`, placed at offset `off`, into
-/// `classes`. Fails for misaligned values, scalable vectors, values past 32 bytes, or more than
+/// `classes`. Fails for misaligned values, scalable vectors, values past 64 bytes, or more than
 /// `variant_budget` variants in total.
 fn classify_eightbytes<'a, Ty, C>(
     cx: &C,
     layout: TyAndLayout<'a, Ty>,
-    classes: &mut [Option<EightbyteClass>; 4],
+    opt: RustAbiOpt,
+    classes: &mut [Option<EightbyteClass>; 8],
     off: Size,
     variant_budget: &mut usize,
 ) -> Result<(), ()>
@@ -1573,7 +1689,11 @@ where
             Primitive::Float(_) => EightbyteClass::Sse,
         },
         BackendRepr::SimdVector { .. } => {
-            if layout.size.bytes() > 8 {
+            // With `hva`, aggregates of vectors use vector registers, and anything else
+            // containing a vector stays in memory rather than being split into integer registers.
+            if layout.size.bytes() > 8 && opt.hva {
+                return Err(());
+            } else if layout.size.bytes() > 8 {
                 EightbyteClass::Int
             } else {
                 EightbyteClass::Sse
@@ -1583,7 +1703,14 @@ where
         BackendRepr::ScalarPair { .. } | BackendRepr::Memory { .. } => {
             for i in 0..layout.fields.count() {
                 let field_off = off + layout.fields.offset(i);
-                classify_eightbytes(cx, layout.field(cx, i), classes, field_off, variant_budget)?;
+                classify_eightbytes(
+                    cx,
+                    layout.field(cx, i),
+                    opt,
+                    classes,
+                    field_off,
+                    variant_budget,
+                )?;
             }
             if let Variants::Multiple { variants, .. } = &layout.variants {
                 if variants.len() > *variant_budget {
@@ -1592,7 +1719,7 @@ where
                 *variant_budget -= variants.len();
                 for variant_idx in variants.indices() {
                     let variant = layout.for_variant(cx, variant_idx);
-                    classify_eightbytes(cx, variant, classes, off, variant_budget)?;
+                    classify_eightbytes(cx, variant, opt, classes, off, variant_budget)?;
                 }
             }
             return Ok(());

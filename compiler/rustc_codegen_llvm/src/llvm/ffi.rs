@@ -178,10 +178,12 @@ pub(crate) enum CallConv {
     X86_64_SysV = 78,
     X86_64_Win64 = 79,
     X86_VectorCall = 80,
+    X86_RegCall = 92,
     X86_Intr = 83,
     AvrNonBlockingInterrupt = 84,
     AvrInterrupt = 85,
     AmdgpuKernel = 91,
+    X86_64_Elastic = 128,
 }
 
 /// Must match the layout of `LLVMLinkage`.

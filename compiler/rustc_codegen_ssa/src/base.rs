@@ -27,7 +27,7 @@ use rustc_middle::mir::interpret::{CTFE_ALLOC_SALT, ErrorHandled, Scalar};
 use rustc_middle::mir::{BinOp, ConstValue};
 use rustc_middle::mono::{CodegenUnit, CodegenUnitNameBuilder, MonoItem, MonoItemPartitions};
 use rustc_middle::query::Providers;
-use rustc_middle::ty::layout::{HasTyCtxt, HasTypingEnv, LayoutOf, TyAndLayout};
+use rustc_middle::ty::layout::{FnAbiOf, HasTyCtxt, HasTypingEnv, LayoutOf, TyAndLayout};
 use rustc_middle::ty::{self, Instance, PatternKind, Ty, TyCtxt, UintTy, Unnormalized};
 use rustc_session::config::{self, EntryFnType};
 use rustc_span::{DUMMY_SP, Symbol, bug, span_bug};
@@ -592,8 +592,20 @@ pub fn maybe_create_entry_wrapper<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
             )
         };
 
-        let result =
-            bx.call(start_ty, None, None, start_fn, ReturnSlot::Direct, &args, None, instance);
+        // `lang_start` is an `extern "Rust"` function, so the call must use its ABI (and calling
+        // convention, which `-Zrust-abi-opt` may change).
+        let start_fn_abi =
+            instance.map(|instance| bx.fn_abi_of_instance(instance, ty::List::empty()));
+        let result = bx.call(
+            start_ty,
+            None,
+            start_fn_abi,
+            start_fn,
+            ReturnSlot::Direct,
+            &args,
+            None,
+            instance,
+        );
         if cx.sess().target.os == Os::Uefi {
             bx.ret(result);
         } else {

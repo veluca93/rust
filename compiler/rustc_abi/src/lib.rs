@@ -829,12 +829,44 @@ pub struct RustAbiOpt {
     /// the parts of the value that are padding in every variant, when that lets them use fewer
     /// registers. Layouts in memory are unchanged.
     pub discr_reg: bool,
+    /// Extends `regs24` to aggregates of up to 32 bytes (four registers).
+    pub regs32: bool,
+    /// Returns aggregates of up to 64 bytes in registers, if the calling convention has enough
+    /// return registers. Does not affect arguments.
+    pub ret64: bool,
+    /// Passes and returns aggregates made only of up to 8 128-bit SIMD vectors in one vector
+    /// register per element.
+    pub hva: bool,
+    /// The backend calling convention used for `extern "Rust"` functions.
+    pub conv: RustAbiConv,
+}
+
+/// The backend calling convention selected by `-Zrust-abi-opt`. Only x86_64 SysV targets use
+/// anything other than `Default`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RustAbiConv {
+    /// The target's C calling convention.
+    #[default]
+    Default,
+    /// LLVM's `x86_regcallcc`.
+    RegCall,
+    /// The experimental LLVM `x86_64_elasticcc` (SysV plus R12-R15 / XMM8-XMM15 for arguments,
+    /// with more return registers).
+    Elastic,
 }
 
 impl RustAbiOpt {
     /// Parses the values passed to `-Zrust-abi-opt`.
     pub fn from_flags<'a>(flags: impl IntoIterator<Item = &'a str>) -> Result<Self, String> {
         let mut opt = Self::default();
+        let set_conv = |opt: &mut Self, conv: RustAbiConv| {
+            if opt.conv != RustAbiConv::Default && opt.conv != conv {
+                return Err("`-Zrust-abi-opt` options `regcall` and `elastic` are exclusive"
+                    .to_string());
+            }
+            opt.conv = conv;
+            Ok(())
+        };
         for flag in flags {
             for part in flag.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                 match part {
@@ -845,6 +877,15 @@ impl RustAbiOpt {
                         opt.agg16 = true;
                         opt.regs24 = true;
                     }
+                    "regs32" => {
+                        opt.agg16 = true;
+                        opt.regs24 = true;
+                        opt.regs32 = true;
+                    }
+                    "ret64" => opt.ret64 = true,
+                    "hva" => opt.hva = true,
+                    "regcall" => set_conv(&mut opt, RustAbiConv::RegCall)?,
+                    "elastic" => set_conv(&mut opt, RustAbiConv::Elastic)?,
                     "discr-reg" => opt.discr_reg = true,
                     // The combination recommended by the experiments in
                     // devtools/rust/g3doc/rust_abi_experiments.md.
@@ -862,19 +903,33 @@ impl RustAbiOpt {
 
     #[inline]
     pub fn any_enabled(&self) -> bool {
-        self.agg16 || self.regs24 || self.discr_reg
+        self.agg16
+            || self.regs24
+            || self.discr_reg
+            || self.regs32
+            || self.ret64
+            || self.hva
+            || self.conv != RustAbiConv::Default
     }
 
     /// The largest `BackendRepr::Memory` aggregate, in bytes, that may be passed in registers.
     #[inline]
     pub fn max_aggregate_bytes(&self) -> u64 {
-        if self.regs24 {
+        if self.regs32 {
+            32
+        } else if self.regs24 {
             24
         } else if self.agg16 {
             16
         } else {
             8
         }
+    }
+
+    /// The largest `BackendRepr::Memory` aggregate, in bytes, that may be returned in registers.
+    #[inline]
+    pub fn max_ret_aggregate_bytes(&self) -> u64 {
+        if self.ret64 { 64 } else { self.max_aggregate_bytes() }
     }
 }
 

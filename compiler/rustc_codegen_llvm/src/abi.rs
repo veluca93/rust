@@ -810,7 +810,18 @@ impl AbiBuilderMethods for Builder<'_, '_, '_> {
 /// ABI, for the current target.
 pub(crate) fn to_llvm_calling_convention(sess: &Session, abi: CanonAbi) -> llvm::CallConv {
     match abi {
-        CanonAbi::C | CanonAbi::Rust => llvm::CCallConv,
+        CanonAbi::C => llvm::CCallConv,
+        CanonAbi::Rust => {
+            let opt = rustc_abi::RustAbiOpt::from_flags(
+                sess.opts.unstable_opts.rust_abi_opt.iter().map(String::as_str),
+            )
+            .unwrap_or_default();
+            match rustc_target::callconv::effective_rust_abi_conv(&sess.target, opt) {
+                rustc_abi::RustAbiConv::Default => llvm::CCallConv,
+                rustc_abi::RustAbiConv::RegCall => llvm::X86_RegCall,
+                rustc_abi::RustAbiConv::Elastic => llvm::X86_64_Elastic,
+            }
+        }
         CanonAbi::RustCold => llvm::PreserveMost,
         CanonAbi::RustPreserveNone => match &sess.target.arch {
             Arch::X86_64 | Arch::AArch64 => llvm::PreserveNone,

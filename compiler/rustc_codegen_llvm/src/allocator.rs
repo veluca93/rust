@@ -1,4 +1,5 @@
 use libc::c_uint;
+use rustc_abi::CanonAbi;
 use rustc_ast::expand::allocator::{
     AllocatorMethod, AllocatorTy, NO_ALLOC_SHIM_IS_UNSTABLE, SpecialAllocatorMethod,
     default_fn_name, global_fn_name,
@@ -75,11 +76,14 @@ pub(crate) unsafe fn codegen(
 
         let mut attrs = CodegenFnAttrs::new();
         attrs.flags |= alloc_attr_flag;
+        // The default implementations of the allocation methods (`__rdl_alloc` etc.) are
+        // `extern "C"`; the others (e.g. `__rdl_alloc_error_handler`) are `extern "Rust"`.
+        let callee_abi = if method.special.is_some() { CanonAbi::C } else { CanonAbi::Rust };
         create_wrapper_function(
             tcx,
             &cx,
             &from_name,
-            Some(&to_name),
+            Some((&to_name, callee_abi)),
             &args,
             output,
             no_return,
@@ -110,17 +114,19 @@ fn create_wrapper_function(
     tcx: TyCtxt<'_>,
     cx: &SimpleCx<'_>,
     from_name: &str,
-    to_name: Option<&str>,
+    to_name: Option<(&str, CanonAbi)>,
     args: &[&Type],
     output: Option<&Type>,
     no_return: bool,
     attrs: &CodegenFnAttrs,
 ) {
     let ty = cx.type_func(args, output.unwrap_or_else(|| cx.type_void()));
+    // The shims are called as `extern "Rust"` functions.
+    let cconv = crate::abi::to_llvm_calling_convention(tcx.sess, CanonAbi::Rust);
     let llfn = declare_simple_fn(
         &cx,
         from_name,
-        llvm::CallConv::CCallConv,
+        cconv,
         llvm::UnnamedAddr::Global,
         llvm::Visibility::from_generic(tcx.sess.default_visibility()),
         ty,
@@ -151,11 +157,12 @@ fn create_wrapper_function(
     let llbb = unsafe { llvm::LLVMAppendBasicBlockInContext(cx.llcx, llfn, c"entry".as_ptr()) };
     let mut bx = SBuilder::build(&cx, llbb);
 
-    if let Some(to_name) = to_name {
+    if let Some((to_name, callee_abi)) = to_name {
+        let callee_cconv = crate::abi::to_llvm_calling_convention(tcx.sess, callee_abi);
         let callee = declare_simple_fn(
             &cx,
             to_name,
-            llvm::CallConv::CCallConv,
+            callee_cconv,
             llvm::UnnamedAddr::Global,
             llvm::Visibility::Hidden,
             ty,
@@ -172,6 +179,7 @@ fn create_wrapper_function(
             .map(|(i, _)| llvm::get_param(llfn, i as c_uint))
             .collect::<Vec<_>>();
         let ret = bx.call(ty, callee, &args, None);
+        llvm::SetInstructionCallConv(ret, callee_cconv);
         llvm::LLVMSetTailCall(ret, TRUE);
         if output.is_some() {
             bx.ret(ret);
