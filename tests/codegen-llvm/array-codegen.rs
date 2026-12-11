@@ -18,12 +18,9 @@ pub fn array_load(a: &[u8; 4]) -> [u8; 4] {
 #[no_mangle]
 pub fn array_store(a: [u8; 4], p: &mut [u8; 4]) {
     // CHECK-NOT: alloca
-    // CHECK: %[[TEMP:.+]] = alloca [4 x i8], [[TEMPALIGN:align [0-9]+]]
+    // CHECK: %a = alloca [4 x i8], align 1
     // CHECK-NOT: alloca
-    // CHECK: %a = alloca [4 x i8]
-    // CHECK-NOT: alloca
-    // store i32 %0, ptr %[[TEMP]]
-    // CHECK: call void @llvm.memcpy.{{.+}}(ptr align 1 %a, ptr [[TEMPALIGN]] %[[TEMP]], {{.+}} 4, i1 false)
+    // CHECK: store i32 %0, ptr %a, align 1
     // CHECK: call void @llvm.memcpy.{{.+}}(ptr align 1 %p, ptr align 1 %a, {{.+}} 4, i1 false)
     *p = a;
 }

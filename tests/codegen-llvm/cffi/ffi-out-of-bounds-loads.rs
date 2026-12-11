@@ -34,8 +34,12 @@ pub fn test() {
     let s = S { f1: 1, f2: 2, f3: 3 };
     unsafe {
         // CHECK: [[ALLOCA:%.+]] = alloca [16 x i8], align 8
-        // CHECK: [[LOAD:%.+]] = load { i64, i32 }, ptr [[ALLOCA]], align 8
-        // CHECK: call void @foo({ i64, i32 } [[LOAD]])
+        // CHECK: [[LOAD0:%.+]] = load i64, ptr [[ALLOCA]], align 8
+        // CHECK: [[STRUCT0:%.+]] = insertvalue { i64, i32 } poison, i64 [[LOAD0]], 0
+        // CHECK: [[GEP:%.+]] = getelementptr inbounds i8, ptr [[ALLOCA]], i64 8
+        // CHECK: [[LOAD1:%.+]] = load i32, ptr [[GEP]], align 8
+        // CHECK: [[STRUCT1:%.+]] = insertvalue { i64, i32 } [[STRUCT0]], i32 [[LOAD1]], 1
+        // CHECK: call void @foo({ i64, i32 } [[STRUCT1]])
         foo(s);
     }
 }

@@ -622,18 +622,24 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                     },
                     LocalRef::UnsizedPlace(_) => bug!("return type must be sized"),
                 };
-                let llslot = match op.val {
+                let (llslot, slot_align) = match op.val {
                     Immediate(_) | Pair(..) => {
-                        let scratch = PlaceRef::alloca(bx, self.fn_abi.ret.layout);
+                        // `load_cast` may read up to `cast_ty.size()` bytes, which can exceed the
+                        // Rust layout's size, so the scratch slot must cover both.
+                        let ret_layout = self.fn_abi.ret.layout;
+                        let scratch_align = cmp::max(cast_ty.align(bx), ret_layout.align.abi);
+                        let scratch_size = cmp::max(cast_ty.size(bx), ret_layout.size);
+                        let llval = bx.alloca(scratch_size, scratch_align);
+                        let scratch = PlaceRef::new_sized_aligned(llval, ret_layout, scratch_align);
                         op.val.store(bx, scratch);
-                        scratch.val.llval
+                        (scratch.val.llval, scratch_align)
                     }
                     Ref(place_val) => {
                         assert_eq!(
                             place_val.align, op.layout.align.abi,
                             "return place is unaligned!"
                         );
-                        place_val.llval
+                        (place_val.llval, place_val.align)
                     }
                     ZeroSized => bug!("ZST return value shouldn't be in PassMode::Cast"),
                 };
@@ -645,7 +651,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                     self.clear_padding_cmse(bx, llslot, ret_layout.size, ret_layout);
                 }
 
-                load_cast(bx, cast_ty, llslot, self.fn_abi.ret.layout.align.abi)
+                load_cast(bx, cast_ty, llslot, slot_align)
             }
             PassMode::IndirectUnsized { .. } => bug!("unsized returns are not supported"),
         };
@@ -2017,10 +2023,16 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                     lifetime_ends_after_call.push((scratch.llval, arg.layout.size));
                     (scratch.llval, scratch.align, true)
                 }
-                PassMode::Cast { .. } => {
-                    let scratch = PlaceRef::alloca(bx, arg.layout);
-                    op.store_with_annotation(bx, scratch);
-                    (scratch.val.llval, scratch.val.align, true)
+                PassMode::Cast { ref cast, .. } => {
+                    // Size the scratch slot so that `load_cast` below can read the cast type
+                    // directly from it without a second bounce buffer.
+                    let scratch_size = cmp::max(cast.size(bx), arg.layout.size);
+                    let scratch_align = cmp::max(cast.align(bx), arg.layout.align.abi);
+                    let scratch = PlaceValue::alloca(bx, scratch_size, scratch_align);
+                    bx.lifetime_start(scratch.llval, scratch_size);
+                    op.store_with_annotation(bx, scratch.with_type(arg.layout));
+                    lifetime_ends_after_call.push((scratch.llval, scratch_size));
+                    (scratch.llval, scratch.align, true)
                 }
                 PassMode::Direct(_) => (op.immediate(), arg.layout.align.abi, false),
                 PassMode::Ignore | PassMode::Pair(..) | PassMode::IndirectUnsized { .. } => {
@@ -2079,45 +2091,56 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
             // Have to load the argument, maybe while casting it.
             if let PassMode::Cast { cast, pad_i32_count: _ } = &arg.mode {
                 // The ABI mandates that the value is passed as a different struct representation.
-                // Spill and reload it from the stack to convert from the Rust representation to
-                // the ABI representation.
-                let scratch_size = cast.size(bx);
-                let scratch_align = cast.align(bx);
-                // Note that the ABI type may be either larger or smaller than the Rust type,
-                // due to the presence or absence of trailing padding. For example:
-                // - On some ABIs, the Rust layout { f64, f32, <f32 padding> } may omit padding
-                //   when passed by value, making it smaller.
-                // - On some ABIs, the Rust layout { u16, u16, u16 } may be padded up to 8 bytes
-                //   when passed by value, making it larger.
-                let copy_bytes = cmp::min(cast.unaligned_size(bx).bytes(), arg.layout.size.bytes());
-                // Allocate some scratch space...
-                let llscratch = bx.alloca(scratch_size, scratch_align);
-                bx.lifetime_start(llscratch, scratch_size);
-                // ...memcpy the value...
-                bx.memcpy(
-                    llscratch,
-                    scratch_align,
-                    llval,
-                    align,
-                    bx.const_usize(copy_bytes),
-                    MemFlags::empty(),
-                    None,
-                );
-
-                // The arguments of an `extern "cmse-nonsecure-call"` function cross the secure
-                // boundary. Clear any padding bytes so information does not leak.
-                if conv == CanonAbi::Arm(ArmCall::CCmseNonSecureCall) {
-                    self.clear_padding_cmse(
-                        bx,
+                // When the source can be read as the ABI type in place, load the cast value
+                // directly from it. This is the case when the cast type fits within the Rust
+                // layout, or when the value was spilled to a scratch slot above that was already
+                // sized for the cast type.
+                if conv != CanonAbi::Arm(ArmCall::CCmseNonSecureCall)
+                    && (can_direct_cast_mem(bx, cast, arg.layout.size) || !matches!(op.val, Ref(_)))
+                {
+                    llval = load_cast(bx, cast, llval, align);
+                } else {
+                    // Otherwise spill and reload it from the stack to convert from the Rust
+                    // representation to the ABI representation.
+                    let scratch_size = cmp::max(cast.size(bx), arg.layout.size);
+                    let scratch_align = cmp::max(cast.align(bx), arg.layout.align.abi);
+                    // Note that the ABI type may be either larger or smaller than the Rust type,
+                    // due to the presence or absence of trailing padding. For example:
+                    // - On some ABIs, the Rust layout { f64, f32, <f32 padding> } may omit padding
+                    //   when passed by value, making it smaller.
+                    // - On some ABIs, the Rust layout { u16, u16, u16 } may be padded up to 8 bytes
+                    //   when passed by value, making it larger.
+                    let copy_bytes =
+                        cmp::min(cast.unaligned_size(bx).bytes(), arg.layout.size.bytes());
+                    // Allocate some scratch space...
+                    let llscratch = bx.alloca(scratch_size, scratch_align);
+                    bx.lifetime_start(llscratch, scratch_size);
+                    // ...memcpy the value...
+                    bx.memcpy(
                         llscratch,
-                        Size::from_bytes(copy_bytes),
-                        arg.layout,
+                        scratch_align,
+                        llval,
+                        align,
+                        bx.const_usize(copy_bytes),
+                        MemFlags::empty(),
+                        None,
                     );
-                }
 
-                // ...and then load it with the ABI type.
-                llval = load_cast(bx, cast, llscratch, scratch_align);
-                bx.lifetime_end(llscratch, scratch_size);
+                    // The arguments of an `extern "cmse-nonsecure-call"` function cross the secure
+                    // boundary. Clear any padding bytes so information does not leak.
+                    if conv == CanonAbi::Arm(ArmCall::CCmseNonSecureCall) {
+                        self.clear_padding_cmse(
+                            bx,
+                            llscratch,
+                            Size::from_bytes(copy_bytes),
+                            arg.layout,
+                        );
+                    }
+
+                    // ...and then load it with the ABI type.
+                    llval = load_cast(bx, cast, llscratch, scratch_align);
+                    bx.lifetime_end(llscratch, scratch_size);
+                }
             } else {
                 // We can't use `PlaceRef::load` here because the argument
                 // may have a type we don't treat as immediate, but the ABI
@@ -2582,6 +2605,23 @@ fn load_cast<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
         let res = bx.cx().const_poison(cast_ty);
         let res = bx.insert_value(res, first, 0);
         bx.insert_value(res, second, 1)
+    } else if cast.unaligned_size(bx) < cast.size(bx)
+        && let Some(elems) = cast_target_elements(cast)
+    {
+        // Loading the whole cast type would read its trailing padding, which may lie past the
+        // end of the source. Build the aggregate from per-element loads instead.
+        let mut res = bx.cx().const_poison(cast_ty);
+        for (idx, &(off, reg)) in elems.iter().enumerate() {
+            let elem_ty = bx.reg_backend_type(&reg);
+            let src = if off == Size::ZERO {
+                ptr
+            } else {
+                bx.inbounds_ptradd(ptr, bx.const_usize(off.bytes()))
+            };
+            let elem_val = bx.load(elem_ty, src, align.restrict_for_offset(off));
+            res = bx.insert_value(res, elem_val, idx as u64);
+        }
+        res
     } else {
         bx.load(cast_ty, ptr, align)
     }
@@ -2602,7 +2642,73 @@ pub fn store_cast<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
         bx.store(first, ptr, align);
         let second_ptr = bx.inbounds_ptradd(ptr, bx.const_usize(offset_from_start.bytes()));
         bx.store(second, second_ptr, align.restrict_for_offset(offset_from_start));
+    } else if (bx.sess().opts.optimize == OptLevel::No || cast.unaligned_size(bx) < cast.size(bx))
+        && let Some(elems) = cast_target_elements(cast)
+    {
+        // Store each element separately. This avoids writing the cast type's trailing padding
+        // past the end of the destination, and at `-O0` keeps aggregate-typed stores (which
+        // FastISel cannot select) out of the IR.
+        for (idx, &(off, _reg)) in elems.iter().enumerate() {
+            let elem_val = bx.extract_value(value, idx as u64);
+            let dst = if off == Size::ZERO {
+                ptr
+            } else {
+                bx.inbounds_ptradd(ptr, bx.const_usize(off.bytes()))
+            };
+            bx.store(elem_val, dst, align.restrict_for_offset(off));
+        }
     } else {
         bx.store(value, ptr, align);
     };
+}
+
+/// Returns whether a value of `cast` type can be loaded from or stored to a Rust place of size
+/// `layout_size` directly, without going through a scratch slot sized for the cast type.
+pub fn can_direct_cast_mem<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
+    bx: &Bx,
+    cast: &CastTarget,
+    layout_size: Size,
+) -> bool {
+    cast.size(bx) <= layout_size
+}
+
+/// Returns the `(offset, reg)` of each element of the LLVM struct type produced for `cast`, if
+/// it has more than one element and each element sits at a naturally aligned offset (so the
+/// offsets match both the LLVM struct layout and the Rust memory layout).
+fn cast_target_elements(cast: &CastTarget) -> Option<Vec<(Size, Reg)>> {
+    if cast.rest_offset.is_some() || cast.rest.is_consecutive {
+        return None;
+    }
+    let rest_count = if cast.rest.total == Size::ZERO {
+        0
+    } else {
+        if !cast.rest.unit.size.bytes().is_power_of_two()
+            || !cast.rest.total.bytes().is_multiple_of(cast.rest.unit.size.bytes())
+        {
+            return None;
+        }
+        cast.rest.total.bytes() / cast.rest.unit.size.bytes()
+    };
+    if cast.prefix.is_empty() && rest_count <= 1 {
+        return None;
+    }
+    let mut elems = Vec::with_capacity(cast.prefix.len() + rest_count as usize);
+    // Power-of-two element sizes at offsets that are multiples of their size guarantee that LLVM
+    // inserts no padding between struct elements, whatever each element's ABI alignment is.
+    let mut off = Size::ZERO;
+    for &reg in &cast.prefix {
+        if !reg.size.bytes().is_power_of_two() || !off.bytes().is_multiple_of(reg.size.bytes()) {
+            return None;
+        }
+        elems.push((off, reg));
+        off += reg.size;
+    }
+    for _ in 0..rest_count {
+        if !off.bytes().is_multiple_of(cast.rest.unit.size.bytes()) {
+            return None;
+        }
+        elems.push((off, cast.rest.unit));
+        off += cast.rest.unit.size;
+    }
+    Some(elems)
 }

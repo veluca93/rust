@@ -260,8 +260,13 @@ impl<'ll, 'tcx> ArgAbiExt<'ll, 'tcx> for ArgAbi<'tcx, Ty<'tcx>> {
             }
             PassMode::Cast { cast, pad_i32_count: _ } => {
                 // The ABI mandates that the value is passed as a different struct representation.
-                // Spill and reload it from the stack to convert from the ABI representation to
-                // the Rust representation.
+                // If the cast type fits within the destination, store it there directly.
+                if rustc_codegen_ssa::mir::can_direct_cast_mem(bx, cast, self.layout.size) {
+                    rustc_codegen_ssa::mir::store_cast(bx, cast, val, dst.val.llval, dst.val.align);
+                    return;
+                }
+                // Otherwise spill and reload it from the stack to convert from the ABI
+                // representation to the Rust representation.
                 let scratch_size = cast.size(bx);
                 let scratch_align = cast.align(bx);
                 // Note that the ABI type may be either larger or smaller than the Rust type,
