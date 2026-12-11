@@ -825,6 +825,10 @@ pub struct RustAbiOpt {
     /// `String`), and returns `ScalarPair`s that need three registers (e.g. `Option<u128>`) in
     /// registers instead of through a return area pointer.
     pub regs24: bool,
+    /// Passes and returns 24- and 32-byte direct-tagged enums (e.g. `Result<u128, u32>`) without
+    /// the parts of the value that are padding in every variant, when that lets them use fewer
+    /// registers. Layouts in memory are unchanged.
+    pub discr_reg: bool,
 }
 
 impl RustAbiOpt {
@@ -841,6 +845,7 @@ impl RustAbiOpt {
                         opt.agg16 = true;
                         opt.regs24 = true;
                     }
+                    "discr-reg" => opt.discr_reg = true,
                     other => return Err(format!("unknown `-Zrust-abi-opt` option `{other}`")),
                 }
             }
@@ -850,7 +855,7 @@ impl RustAbiOpt {
 
     #[inline]
     pub fn any_enabled(&self) -> bool {
-        self.agg16 || self.regs24
+        self.agg16 || self.regs24 || self.discr_reg
     }
 
     /// The largest `BackendRepr::Memory` aggregate, in bytes, that may be passed in registers.

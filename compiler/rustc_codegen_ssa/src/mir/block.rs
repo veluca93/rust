@@ -2,8 +2,8 @@ use std::cmp;
 use std::ops::Range;
 
 use rustc_abi::{
-    Align, ArmCall, BackendRepr, CanonAbi, ExternAbi, FieldsShape, HasDataLayout, Reg, Size,
-    VariantIdx, Variants, WrappingRange,
+    Align, ArmCall, BackendRepr, CanonAbi, ExternAbi, FieldsShape, HasDataLayout, Reg, RegKind,
+    Size, VariantIdx, Variants, WrappingRange,
 };
 use rustc_ast as ast;
 use rustc_ast::{InlineAsmOptions, InlineAsmTemplatePiece};
@@ -2606,6 +2606,9 @@ fn load_cast<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
     align: Align,
 ) -> Bx::Value {
     let cast_ty = bx.cast_backend_type(cast);
+    if let Some(fields) = &cast.packed_fields {
+        return load_packed_cast(bx, cast, fields, ptr, align);
+    }
     if let Some(offset_from_start) = cast.rest_offset {
         assert_eq!(cast.prefix.len(), 1);
         assert_eq!(cast.rest.unit.size, cast.rest.total);
@@ -2646,6 +2649,9 @@ pub fn store_cast<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
     ptr: Bx::Value,
     align: Align,
 ) {
+    if let Some(fields) = &cast.packed_fields {
+        return store_packed_cast(bx, cast, fields, value, ptr, align);
+    }
     if let Some(offset_from_start) = cast.rest_offset {
         assert_eq!(cast.prefix.len(), 1);
         assert_eq!(cast.rest.unit.size, cast.rest.total);
@@ -2674,6 +2680,107 @@ pub fn store_cast<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
     };
 }
 
+/// Builds a value of a `packed_fields` cast type (a uniform `i64` sequence, or a single `i64`)
+/// from the Rust value at `ptr`, shifting each field into its position in its ABI word.
+fn load_packed_cast<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
+    bx: &mut Bx,
+    cast: &CastTarget,
+    fields: &[(Size, Size, Size)],
+    ptr: Bx::Value,
+    align: Align,
+) -> Bx::Value {
+    let cast_ty = bx.cast_backend_type(cast);
+    let i64_ty = bx.type_i64();
+    let n_words = cast.size(bx).bytes() / 8;
+    let is_scalar = n_words == 1 && cast.prefix.is_empty() && !cast.rest.is_consecutive;
+    let mut res = bx.cx().const_poison(cast_ty);
+    for w in 0..n_words {
+        let mut word = None;
+        for &(rust_off, abi_off, size) in fields.iter().filter(|f| f.1.bytes() / 8 == w) {
+            let ty = bx.reg_backend_type(&Reg { kind: RegKind::Integer, size });
+            let src = if rust_off == Size::ZERO {
+                ptr
+            } else {
+                bx.inbounds_ptradd(ptr, bx.const_usize(rust_off.bytes()))
+            };
+            let mut part = bx.load(ty, src, align.restrict_for_offset(rust_off));
+            if size.bytes() != 8 {
+                part = bx.zext(part, i64_ty);
+                let shift = (abi_off.bytes() % 8) * 8;
+                if shift != 0 {
+                    part = bx.shl(part, bx.const_u64(shift));
+                }
+            }
+            word = Some(match word {
+                None => part,
+                Some(acc) => bx.or_disjoint(acc, part),
+            });
+        }
+        if let Some(word) = word {
+            if is_scalar {
+                return word;
+            }
+            res = bx.insert_value(res, word, w);
+        }
+    }
+    res
+}
+
+/// Stores a value of a `packed_fields` cast type into the Rust value at `ptr`.
+fn store_packed_cast<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
+    bx: &mut Bx,
+    cast: &CastTarget,
+    fields: &[(Size, Size, Size)],
+    value: Bx::Value,
+    ptr: Bx::Value,
+    align: Align,
+) {
+    let n_words = cast.size(bx).bytes() / 8;
+    let is_scalar = n_words == 1 && cast.prefix.is_empty() && !cast.rest.is_consecutive;
+    // Only the low bytes of the enum's tag at offset 0 may be passed, and the tag may be wider
+    // than a word (it can be widened into alignment padding, e.g. to `i128`). The bytes after the
+    // field at offset 0, up to the next field or the alignment, are padding in every variant or
+    // the zero high bytes of the tag, so the field is zero-extended over them.
+    let next_off = fields
+        .iter()
+        .map(|&(rust_off, ..)| rust_off.bytes())
+        .filter(|&off| off > 0)
+        .min()
+        .unwrap_or(u64::MAX);
+    // The largest power of two that fits.
+    let tag_ext = 1 << align.bytes().min(next_off).min(16).ilog2();
+    for w in 0..n_words {
+        if !fields.iter().any(|f| f.1.bytes() / 8 == w) {
+            continue;
+        }
+        let word = if is_scalar { value } else { bx.extract_value(value, w) };
+        for &(rust_off, abi_off, size) in fields.iter().filter(|f| f.1.bytes() / 8 == w) {
+            let part = if size.bytes() == 8 {
+                word
+            } else {
+                let shift = (abi_off.bytes() % 8) * 8;
+                let shifted = if shift == 0 { word } else { bx.lshr(word, bx.const_u64(shift)) };
+                bx.trunc(shifted, bx.reg_backend_type(&Reg { kind: RegKind::Integer, size }))
+            };
+            if rust_off == Size::ZERO && size.bytes() < tag_ext {
+                let ext_ty = bx.reg_backend_type(&Reg {
+                    kind: RegKind::Integer,
+                    size: Size::from_bytes(tag_ext),
+                });
+                let part = bx.zext(part, ext_ty);
+                bx.store(part, ptr, align);
+            } else {
+                let dst = if rust_off == Size::ZERO {
+                    ptr
+                } else {
+                    bx.inbounds_ptradd(ptr, bx.const_usize(rust_off.bytes()))
+                };
+                bx.store(part, dst, align.restrict_for_offset(rust_off));
+            }
+        }
+    }
+}
+
 /// Returns whether a value of `cast` type can be loaded from or stored to a Rust place of size
 /// `layout_size` directly, without going through a scratch slot sized for the cast type.
 pub fn can_direct_cast_mem<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
@@ -2681,7 +2788,9 @@ pub fn can_direct_cast_mem<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
     cast: &CastTarget,
     layout_size: Size,
 ) -> bool {
-    cast.size(bx) <= layout_size
+    // Packed casts only access the bytes named in `packed_fields`.
+    cast.packed_fields.is_some()
+        || cast.size(bx) <= layout_size
         // `load_cast` and `store_cast` only touch the first `unaligned_size` bytes of these cast
         // types. `-Zrust-abi-opt` produces many such casts (e.g. `{ i64, i32 }` for `[u32; 3]`).
         || (bx.tcx().rust_abi_opt().any_enabled()
@@ -2711,7 +2820,7 @@ pub fn rust_abi_cast_params<'tcx>(
 /// it has more than one element and each element sits at a naturally aligned offset (so the
 /// offsets match both the LLVM struct layout and the Rust memory layout).
 pub fn cast_target_elements(cast: &CastTarget) -> Option<Vec<(Size, Reg)>> {
-    if cast.rest_offset.is_some() || cast.rest.is_consecutive {
+    if cast.packed_fields.is_some() || cast.rest_offset.is_some() || cast.rest.is_consecutive {
         return None;
     }
     let rest_count = if cast.rest.total == Size::ZERO {

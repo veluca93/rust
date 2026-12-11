@@ -2,8 +2,9 @@ use std::{fmt, iter};
 
 use arrayvec::ArrayVec;
 use rustc_abi::{
-    AddressSpace, Align, BackendRepr, CanonAbi, ExternAbi, FieldsShape, HasDataLayout, Primitive,
-    Reg, RegKind, RustAbiOpt, Scalar, Size, TyAbiInterface, TyAndLayout, Variants,
+    AddressSpace, Align, BackendRepr, CanonAbi, Endian, ExternAbi, FieldsShape, HasDataLayout,
+    Primitive, Reg, RegKind, RustAbiOpt, Scalar, Size, TagEncoding, TyAbiInterface, TyAndLayout,
+    Variants,
 };
 use rustc_macros::StableHash;
 
@@ -284,7 +285,7 @@ impl Uniform {
 /// `rest.unit` register type gets repeated often enough to cover `rest.size`. This describes the
 /// actual type used for the call; the Rust type of the argument is then transmuted to this ABI type
 /// (and all data in the padding between the registers is dropped).
-#[derive(Clone, PartialEq, Eq, Hash, Debug, StableHash)]
+#[derive(Clone, PartialEq, Eq, Hash, StableHash)]
 pub struct CastTarget {
     // Note that this is fixed to 8 elements for now as ABIs currently don't
     // need anything further beyond that, and when this code was originally
@@ -296,6 +297,28 @@ pub struct CastTarget {
     pub rest_offset: Option<Size>,
     pub rest: Uniform,
     pub attrs: ArgAttributes,
+    /// If set, the value is not transmuted to the cast type; instead each
+    /// `(rust_offset, abi_offset, size)` entry moves `size` bytes of integer data between
+    /// `rust_offset` in the Rust value and `abi_offset` in the cast type, whose `rest` must be a
+    /// uniform `i64` sequence. Bytes not covered by any entry (padding) are not passed.
+    /// Used by `-Zrust-abi-opt=discr-reg`.
+    pub packed_fields: Option<Box<[(Size, Size, Size)]>>,
+}
+
+// Written out so that the debug output (e.g. of `#[rustc_abi(debug)]`) is unchanged when
+// `packed_fields` is unset.
+impl fmt::Debug for CastTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("CastTarget");
+        s.field("prefix", &self.prefix)
+            .field("rest_offset", &self.rest_offset)
+            .field("rest", &self.rest)
+            .field("attrs", &self.attrs);
+        if let Some(packed_fields) = &self.packed_fields {
+            s.field("packed_fields", packed_fields);
+        }
+        s.finish()
+    }
 }
 
 impl From<Reg> for CastTarget {
@@ -312,7 +335,7 @@ impl From<Uniform> for CastTarget {
 
 impl CastTarget {
     pub fn prefixed(prefix: ArrayVec<Reg, 8>, rest: Uniform) -> Self {
-        Self { prefix, rest_offset: None, rest, attrs: ArgAttributes::new() }
+        Self { prefix, rest_offset: None, rest, attrs: ArgAttributes::new(), packed_fields: None }
     }
 
     pub fn offset_pair(a: Reg, offset_from_start: Size, b: Reg) -> Self {
@@ -323,7 +346,13 @@ impl CastTarget {
             rest_offset: Some(offset_from_start),
             rest: b.into(),
             attrs: ArgAttributes::new(),
+            packed_fields: None,
         }
+    }
+
+    pub fn with_packed_fields(mut self, packed_fields: ArrayVec<(Size, Size, Size), 8>) -> Self {
+        self.packed_fields = Some(packed_fields.into_iter().collect());
+        self
     }
 
     pub fn with_attrs(mut self, attrs: ArgAttributes) -> Self {
@@ -374,17 +403,20 @@ impl CastTarget {
             rest_offset: rest_offset_l,
             rest: rest_l,
             attrs: attrs_l,
+            packed_fields: packed_l,
         } = self;
         let CastTarget {
             prefix: prefix_r,
             rest_offset: rest_offset_r,
             rest: rest_r,
             attrs: attrs_r,
+            packed_fields: packed_r,
         } = other;
         prefix_l == prefix_r
             && rest_offset_l == rest_offset_r
             && rest_l == rest_r
             && attrs_l.eq_abi(attrs_r)
+            && packed_l == packed_r
     }
 }
 
@@ -951,7 +983,15 @@ impl<'a, Ty> FnAbi<'a, Ty> {
                         arg.cast_to_maybe_noundef(Reg { kind: RegKind::Integer, size }, cx);
                     } else if abi_opt && arg.layout.is_sized() {
                         let is_ret = arg_idx.is_none();
-                        match classify_rust_abi_aggregate(cx, arg.layout, is_ret, max_agg_size) {
+                        let classified = classify_rust_abi_aggregate(
+                            cx,
+                            arg.layout,
+                            opt,
+                            is_ret,
+                            regs.int,
+                            max_agg_size,
+                        );
+                        match classified {
                             Some((cast, needed_int, needed_fp))
                                 if is_ret || (needed_int <= regs.int && needed_fp <= regs.fp) =>
                             {
@@ -1017,7 +1057,10 @@ where
     C: HasDataLayout + HasTargetSpec,
 {
     match layout.backend_repr {
-        BackendRepr::Memory { .. } => layout.size <= max_agg_size,
+        BackendRepr::Memory { .. } => {
+            layout.size <= max_agg_size
+                || (opt.discr_reg && try_pack_enum_discr_reg(cx, layout).is_some())
+        }
         BackendRepr::ScalarPair { a, b, .. } => {
             let regs = |s: Scalar| match s.primitive() {
                 Primitive::Float(_) => (0, 1),
@@ -1028,7 +1071,8 @@ where
             let (int_a, fp_a) = regs(a);
             let (int_b, fp_b) = regs(b);
             let (needed_int, needed_fp) = (int_a + int_b, fp_a + fp_b);
-            let max_regs = (opt.max_aggregate_bytes() / 8).max(2) as usize;
+            let min_regs = if opt.discr_reg { 3 } else { 2 };
+            let max_regs = (opt.max_aggregate_bytes() / 8).max(min_regs) as usize;
             // x86_64 returns in `%rax`, `%rdx`, `%rcx` and `%xmm0`, `%xmm1`; aarch64 in `x0..x7`
             // and `v0..v7`.
             let (max_ret_int, max_ret_fp) = match cx.target_spec().arch {
@@ -1092,7 +1136,9 @@ impl ArgRegs {
 fn classify_rust_abi_aggregate<'a, Ty, C>(
     cx: &C,
     layout: TyAndLayout<'a, Ty>,
+    opt: RustAbiOpt,
     is_ret: bool,
+    avail_int_regs: usize,
     max_agg_size: Size,
 ) -> Option<(CastTarget, usize, usize)>
 where
@@ -1101,9 +1147,10 @@ where
 {
     let size = layout.size;
     let bytes = size.bytes();
+    let max_bytes = if opt.discr_reg { max_agg_size.bytes().max(32) } else { max_agg_size.bytes() };
     // Byte buffers with low alignment are left in memory: loading them into registers needs
     // unaligned or partial loads that cost more than passing a pointer.
-    if bytes <= 8 || size > max_agg_size || layout.align.abi.bytes() < 4 {
+    if bytes <= 8 || bytes > max_bytes || layout.align.abi.bytes() < 4 {
         return None;
     }
     // Values that straddle a register boundary would have to be reassembled from two registers,
@@ -1113,6 +1160,21 @@ where
         return None;
     }
     let n = bytes.div_ceil(8) as usize;
+
+    // Only drop an enum's padding when it would otherwise not be passed in registers, so values
+    // that already fit aren't repacked with shifts and masks.
+    let would_spill = size > max_agg_size || (!is_ret && n > avail_int_regs);
+    if opt.discr_reg
+        && would_spill
+        && let Some((packed_size, packed_fields)) = try_pack_enum_discr_reg(cx, layout)
+    {
+        let cast = CastTarget::from(Uniform::new(Reg::i64(), packed_size))
+            .with_packed_fields(packed_fields);
+        return Some((cast, packed_size.bytes().div_ceil(8) as usize, 0));
+    }
+    if size > max_agg_size {
+        return None;
+    }
 
     // An integer cast covering `size`. A trailing half-word is passed as `i32` so that the cast
     // type does not extend past the end of the value.
@@ -1186,6 +1248,231 @@ where
             ))
         }
         _ => None,
+    }
+}
+
+/// For `-Zrust-abi-opt=discr-reg`: finds a shorter encoding of a 24- or 32-byte direct-tagged
+/// integer-only enum that leaves out its padding, returning the packed size and the
+/// `(rust_offset, abi_offset, size)` entries for `CastTarget::packed_fields`.
+///
+/// This applies when an 8-byte word is padding in every variant (e.g. bytes 8..16 of
+/// `Result<u128, u32>`, 32 -> 24 bytes), or when two words each only use one 4-byte half (e.g.
+/// the tag and a trailing `u32`), which are then passed together in one word.
+fn try_pack_enum_discr_reg<'a, Ty, C>(
+    cx: &C,
+    layout: TyAndLayout<'a, Ty>,
+) -> Option<(Size, ArrayVec<(Size, Size, Size), 8>)>
+where
+    Ty: TyAbiInterface<'a, C> + Copy,
+    C: HasDataLayout,
+{
+    let total_bytes = layout.size.bytes();
+    if !matches!(total_bytes, 24 | 32) || layout.align.abi.bytes() < 4 {
+        return None;
+    }
+    let Variants::Multiple { tag_encoding: TagEncoding::Direct, ref variants, .. } = layout.variants
+    else {
+        return None;
+    };
+    if variants.len() > 4 {
+        return None;
+    }
+
+    let mut active = [false; 32];
+    let mut has_float = false;
+    let mut variant_budget = 8;
+    let is_le = cx.data_layout().endian == Endian::Little;
+    mark_active_bytes(
+        cx,
+        layout,
+        Size::ZERO,
+        true,
+        is_le,
+        &mut variant_budget,
+        &mut active,
+        &mut has_float,
+    );
+    if has_float {
+        return None;
+    }
+
+    // The used part of each 8-byte word, as `(rust_offset, size)`.
+    let num_words = (total_bytes / 8) as usize;
+    let mut chunks = ArrayVec::<(Size, Size), 4>::new();
+    for w in 0..num_words {
+        let base = w * 8;
+        let word = &active[base..base + 8];
+        if word == [false; 8] {
+            continue;
+        }
+        if word[4..8] == [false; 4] {
+            chunks.push((Size::from_bytes(base as u64), Size::from_bytes(4)));
+        } else if word[0..4] == [false; 4] {
+            chunks.push((Size::from_bytes((base + 4) as u64), Size::from_bytes(4)));
+        } else if layout.align.abi.bytes() >= 8 {
+            chunks.push((Size::from_bytes(base as u64), Size::from_bytes(8)));
+        } else {
+            return None;
+        }
+    }
+    if chunks.is_empty() {
+        return None;
+    }
+
+    let count_4b = chunks.iter().filter(|&&(_, sz)| sz.bytes() == 4).count();
+    let count_8b = chunks.len() - count_4b;
+    let packed_words = count_8b + count_4b.div_ceil(2);
+    if packed_words >= num_words || packed_words > 3 {
+        return None;
+    }
+
+    // A chunk that starts a word of an 8-byte aligned value is moved as the whole word.
+    let widen = |rust_off: Size, sz: Size| {
+        if rust_off.bytes() % 8 == 0 && layout.align.abi.bytes() >= 8 {
+            Size::from_bytes(8)
+        } else {
+            sz
+        }
+    };
+    let mut packed = ArrayVec::<(Size, Size, Size), 8>::new();
+    let mut cursor = Size::ZERO;
+    if count_4b >= 2 {
+        // Pair the first two 4-byte chunks in ABI word 0, then give each remaining chunk a word.
+        let mut halves = chunks.iter().filter(|&&(_, sz)| sz.bytes() == 4);
+        let &(first, _) = halves.next().unwrap();
+        let &(second, _) = halves.next().unwrap();
+        packed.push((first, Size::ZERO, Size::from_bytes(4)));
+        packed.push((second, Size::from_bytes(4), Size::from_bytes(4)));
+        cursor = Size::from_bytes(8);
+        for &(rust_off, sz) in &chunks {
+            if rust_off != first && rust_off != second {
+                packed.push((rust_off, cursor, widen(rust_off, sz)));
+                cursor += Size::from_bytes(8);
+            }
+        }
+    } else {
+        // At least one whole word is padding; pass each remaining word in its own register.
+        for &(rust_off, sz) in &chunks {
+            packed.push((rust_off, cursor, widen(rust_off, sz)));
+            cursor += Size::from_bytes(8);
+        }
+    }
+    Some((cursor, packed))
+}
+
+/// Marks the bytes of `layout`, placed at offset `off`, that hold data in any variant. On
+/// little-endian targets only the low bytes of the root enum's tag that can be nonzero are
+/// marked. Sets `has_float` for floats, vectors, or too many variants, which aren't packed.
+fn mark_active_bytes<'a, Ty, C>(
+    cx: &C,
+    layout: TyAndLayout<'a, Ty>,
+    off: Size,
+    is_root: bool,
+    is_le: bool,
+    variant_budget: &mut usize,
+    active: &mut [bool; 32],
+    has_float: &mut bool,
+) where
+    Ty: TyAbiInterface<'a, C> + Copy,
+    C: HasDataLayout,
+{
+    if *has_float || layout.is_zst() || layout.is_uninhabited() {
+        return;
+    }
+    let mark = |active: &mut [bool; 32], start: u64, len: u64| {
+        let (start, end) = (start as usize, (start + len) as usize);
+        for b in &mut active[start.min(32)..end.min(32)] {
+            *b = true;
+        }
+    };
+    match layout.backend_repr {
+        BackendRepr::Scalar(scalar) => {
+            if matches!(scalar.primitive(), Primitive::Float(_)) {
+                *has_float = true;
+            }
+            mark(active, off.bytes(), layout.size.bytes());
+        }
+        BackendRepr::SimdVector { .. } | BackendRepr::SimdScalableVector { .. } => {
+            *has_float = true;
+        }
+        BackendRepr::ScalarPair { .. } | BackendRepr::Memory { .. } => {
+            if let FieldsShape::Union(_) = layout.fields {
+                mark(active, off.bytes(), layout.size.bytes());
+                return;
+            }
+            if let FieldsShape::Array { stride, count } = layout.fields {
+                if count > 0 {
+                    let elem = layout.field(cx, 0);
+                    for i in 0..count {
+                        let elem_off = off + stride * i;
+                        mark_active_bytes(
+                            cx,
+                            elem,
+                            elem_off,
+                            false,
+                            is_le,
+                            variant_budget,
+                            active,
+                            has_float,
+                        );
+                    }
+                }
+                return;
+            }
+            for i in 0..layout.fields.count() {
+                let field_off = off + layout.fields.offset(i);
+                let field = layout.field(cx, i);
+                // The tag of the root enum: only its low bytes that can be nonzero carry data.
+                // `store_cast` zero-extends it when writing it back.
+                if is_root
+                    && is_le
+                    && i == 0
+                    && field_off == Size::ZERO
+                    && let BackendRepr::Scalar(scalar) = field.backend_repr
+                    && let Primitive::Int(..) = scalar.primitive()
+                {
+                    let max = scalar.valid_range(cx).end;
+                    let used = match max {
+                        0..=0xff => 1,
+                        0x100..=0xffff => 2,
+                        0x1_0000..=0xffff_ffff => 4,
+                        _ => field.size.bytes(),
+                    };
+                    mark(active, 0, used.min(field.size.bytes()));
+                    continue;
+                }
+                mark_active_bytes(
+                    cx,
+                    field,
+                    field_off,
+                    false,
+                    is_le,
+                    variant_budget,
+                    active,
+                    has_float,
+                );
+            }
+            if let Variants::Multiple { ref variants, .. } = layout.variants {
+                if variants.len() > *variant_budget {
+                    *has_float = true;
+                    return;
+                }
+                *variant_budget -= variants.len();
+                for variant_idx in variants.indices() {
+                    let variant = layout.for_variant(cx, variant_idx);
+                    mark_active_bytes(
+                        cx,
+                        variant,
+                        off,
+                        false,
+                        is_le,
+                        variant_budget,
+                        active,
+                        has_float,
+                    );
+                }
+            }
+        }
     }
 }
 
