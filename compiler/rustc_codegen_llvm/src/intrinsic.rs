@@ -11,7 +11,7 @@ use rustc_codegen_ssa::RetagInfo;
 use rustc_codegen_ssa::base::{compare_simd_types, wants_msvc_seh, wants_wasm_eh};
 use rustc_codegen_ssa::common::{IntPredicate, TypeKind};
 use rustc_codegen_ssa::diagnostics::{ExpectedPointerMutability, InvalidMonomorphization};
-use rustc_codegen_ssa::mir::IntrinsicResult;
+use rustc_codegen_ssa::mir::{IntrinsicResult, rust_abi_cast_params};
 use rustc_codegen_ssa::mir::operand::{OperandRef, OperandValue};
 use rustc_codegen_ssa::mir::place::{PlaceRef, PlaceValue};
 use rustc_codegen_ssa::traits::*;
@@ -33,7 +33,7 @@ use rustc_target::callconv::PassMode;
 use rustc_target::spec::Arch;
 use tracing::debug;
 
-use crate::abi::FnAbiLlvmExt;
+use crate::abi::{FnAbiLlvmExt, LlvmType};
 use crate::builder::Builder;
 use crate::builder::autodiff::{adjust_activity_to_abi, generate_enzyme_call};
 use crate::builder::gpu_offload::{self, OffloadKernelDims, declare_omp_get_num_devices};
@@ -1994,6 +1994,22 @@ fn get_args_from_tuple<'ll, 'tcx>(
             for arg in &fn_abi.args {
                 match arg.mode {
                     PassMode::Ignore => {}
+                    PassMode::Cast { ref cast, .. }
+                        if let Some(params) =
+                            rust_abi_cast_params(bx.tcx(), fn_abi.conv, cast) =>
+                    {
+                        let field = tuple_place.project_field(bx, tuple_index);
+                        for (off, reg) in params {
+                            let src = if off == Size::ZERO {
+                                field.val.llval
+                            } else {
+                                bx.inbounds_ptradd(field.val.llval, bx.const_usize(off.bytes()))
+                            };
+                            let align = field.val.align.restrict_for_offset(off);
+                            result.push(bx.load(reg.llvm_type(bx.cx), src, align));
+                        }
+                        tuple_index += 1;
+                    }
                     PassMode::Direct(_) | PassMode::Cast { .. } => {
                         let field = tuple_place.project_field(bx, tuple_index);
                         let llvm_ty = field.layout.llvm_type(bx.cx);

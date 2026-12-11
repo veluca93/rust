@@ -15,7 +15,7 @@ use rustc_middle::mir::interpret::{CTFE_ALLOC_SALT, Scalar};
 use rustc_middle::mir::{self, AssertKind, InlineAsmMacro, SwitchTargets, UnwindTerminateReason};
 use rustc_middle::ty::layout::{HasTyCtxt, LayoutOf, TyAndLayout, ValidityRequirement};
 use rustc_middle::ty::print::{with_no_trimmed_paths, with_no_visible_paths};
-use rustc_middle::ty::{self, Instance, Ty, TypeVisitableExt};
+use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypeVisitableExt};
 use rustc_session::config::OptLevel;
 use rustc_span::{Span, Spanned, bug, span_bug};
 use rustc_target::callconv::{ArgAbi, ArgAttributes, CastTarget, FnAbi, IndirectMode, PassMode};
@@ -2090,6 +2090,18 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
         if by_ref && !arg.is_indirect() {
             // Have to load the argument, maybe while casting it.
             if let PassMode::Cast { cast, pad_i32_count: _ } = &arg.mode {
+                if let Some(params) = rust_abi_cast_params(bx.tcx(), conv, cast) {
+                    for (off, reg) in params {
+                        let src = if off == Size::ZERO {
+                            llval
+                        } else {
+                            bx.inbounds_ptradd(llval, bx.const_usize(off.bytes()))
+                        };
+                        let elem_ty = bx.reg_backend_type(&reg);
+                        llargs.push(bx.load(elem_ty, src, align.restrict_for_offset(off)));
+                    }
+                    return;
+                }
                 // The ABI mandates that the value is passed as a different struct representation.
                 // When the source can be read as the ABI type in place, load the cast value
                 // directly from it. This is the case when the cast type fits within the Rust
@@ -2677,10 +2689,28 @@ pub fn can_direct_cast_mem<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
             && (cast.rest_offset.is_some() || cast_target_elements(cast).is_some()))
 }
 
+/// Under `-Zrust-abi-opt`, a multi-register cast of an `extern "Rust"` argument is passed to the
+/// backend as one scalar parameter per register instead of as a single first-class aggregate,
+/// which FastISel cannot lower at `-O0`. Returns the `(offset, reg)` of each such parameter, or
+/// `None` if the argument is passed as a single value.
+///
+/// Both the callee's signature and every call site must use this to agree on the parameters.
+pub fn rust_abi_cast_params<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    conv: CanonAbi,
+    cast: &CastTarget,
+) -> Option<Vec<(Size, Reg)>> {
+    if conv == CanonAbi::Rust && tcx.rust_abi_opt().any_enabled() {
+        cast_target_elements(cast)
+    } else {
+        None
+    }
+}
+
 /// Returns the `(offset, reg)` of each element of the LLVM struct type produced for `cast`, if
 /// it has more than one element and each element sits at a naturally aligned offset (so the
 /// offsets match both the LLVM struct layout and the Rust memory layout).
-fn cast_target_elements(cast: &CastTarget) -> Option<Vec<(Size, Reg)>> {
+pub fn cast_target_elements(cast: &CastTarget) -> Option<Vec<(Size, Reg)>> {
     if cast.rest_offset.is_some() || cast.rest.is_consecutive {
         return None;
     }

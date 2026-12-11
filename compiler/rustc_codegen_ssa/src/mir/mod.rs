@@ -28,7 +28,9 @@ mod retag;
 mod rvalue;
 mod statement;
 
-pub use self::block::{can_direct_cast_mem, store_cast};
+pub use self::block::{
+    can_direct_cast_mem, cast_target_elements, rust_abi_cast_params, store_cast,
+};
 use self::debuginfo::{FunctionDebugContext, PerLocalVarDebugInfo};
 use self::operand::{OperandRef, OperandValue};
 use self::place::PlaceRef;

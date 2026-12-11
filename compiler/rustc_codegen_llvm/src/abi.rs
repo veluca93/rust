@@ -8,6 +8,7 @@ use rustc_abi::{
 use rustc_codegen_ssa::MemFlags;
 use rustc_codegen_ssa::mir::operand::{OperandRef, OperandValue};
 use rustc_codegen_ssa::mir::place::{PlaceRef, PlaceValue};
+use rustc_codegen_ssa::mir::{cast_target_elements, rust_abi_cast_params};
 use rustc_codegen_ssa::traits::*;
 use rustc_middle::ty;
 use rustc_middle::ty::Ty;
@@ -306,8 +307,9 @@ impl<'ll, 'tcx> ArgAbiExt<'ll, 'tcx> for ArgAbi<'tcx, Ty<'tcx>> {
         idx: &mut usize,
         dst: PlaceRef<'tcx, &'ll Value>,
     ) {
+        let llfn = bx.llfn();
         let mut next = || {
-            let val = llvm::get_param(bx.llfn(), *idx as c_uint);
+            let val = llvm::get_param(llfn, *idx as c_uint);
             *idx += 1;
             val
         };
@@ -319,11 +321,29 @@ impl<'ll, 'tcx> ArgAbiExt<'ll, 'tcx> for ArgAbi<'tcx, Ty<'tcx>> {
             PassMode::IndirectUnsized { attrs: _, meta_attrs: _ } => {
                 bug!("unsized `ArgAbi` cannot be stored");
             }
-            PassMode::Direct(_)
-            | PassMode::Indirect { attrs: _, address_space: _, mode: _ }
-            | PassMode::Cast { .. } => {
+            PassMode::Direct(_) | PassMode::Indirect { attrs: _, address_space: _, mode: _ } => {
                 let next_arg = next();
                 self.store(bx, next_arg, dst);
+            }
+            PassMode::Cast { ref cast, pad_i32_count: _ } => {
+                let first = next();
+                // An argument scalarized by `rust_abi_cast_params` is spread over several
+                // parameters, the first of which is never of the whole cast type.
+                if bx.val_ty(first) != cast.llvm_type(bx.cx)
+                    && let Some(elems) = cast_target_elements(cast)
+                {
+                    for (i, (off, _reg)) in elems.into_iter().enumerate() {
+                        let val = if i == 0 { first } else { next() };
+                        let ptr = if off == Size::ZERO {
+                            dst.val.llval
+                        } else {
+                            bx.inbounds_ptradd(dst.val.llval, bx.const_usize(off.bytes()))
+                        };
+                        bx.store(val, ptr, dst.val.align.restrict_for_offset(off));
+                    }
+                } else {
+                    self.store(bx, first, dst);
+                }
             }
         }
     }
@@ -437,6 +457,11 @@ impl<'ll, 'tcx> FnAbiLlvmExt<'ll, 'tcx> for FnAbi<'tcx, Ty<'tcx>> {
                         Reg::i32().llvm_type(cx),
                         usize::from(*pad_i32_count),
                     ));
+
+                    if let Some(params) = rust_abi_cast_params(cx.tcx, self.conv, cast) {
+                        llargument_tys.extend(params.iter().map(|(_, reg)| reg.llvm_type(cx)));
+                        continue;
+                    }
 
                     // Compute the LLVM type we use for this function from the cast type.
                     // We assume here that ABI-compatible Rust types have the same cast type.
@@ -624,7 +649,11 @@ impl<'ll, 'tcx> FnAbiLlvmExt<'ll, 'tcx> for FnAbi<'tcx, Ty<'tcx>> {
                     for _ in 0..*pad_i32_count {
                         apply(&ArgAttributes::new());
                     }
-                    apply(&cast.attrs);
+                    let params =
+                        rust_abi_cast_params(cx.tcx, self.conv, cast).map_or(1, |p| p.len());
+                    for _ in 0..params {
+                        apply(&cast.attrs);
+                    }
                 }
             }
         }
@@ -728,7 +757,11 @@ impl<'ll, 'tcx> FnAbiLlvmExt<'ll, 'tcx> for FnAbi<'tcx, Ty<'tcx>> {
                     for _ in 0..*pad_i32_count {
                         apply(bx.cx, &ArgAttributes::new());
                     }
-                    apply(bx.cx, &cast.attrs);
+                    let params =
+                        rust_abi_cast_params(bx.cx.tcx, self.conv, cast).map_or(1, |p| p.len());
+                    for _ in 0..params {
+                        apply(bx.cx, &cast.attrs);
+                    }
                 }
             }
         }

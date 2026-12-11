@@ -40,18 +40,16 @@ pub struct Three64s {
 
 // The cast type covers exactly the 12 bytes of the value, and the arguments and the return value
 // are moved without scratch allocas.
-// CHECK-LABEL: define{{.*}} { i64, i32 } @pass_three32s({ i64, i32 } %0)
+// CHECK-LABEL: define{{.*}} { i64, i32 } @pass_three32s(i64 {{.*}}%0, i32 {{.*}}%1)
 #[no_mangle]
 #[inline(never)]
 pub fn pass_three32s(x: Three32s) -> Three32s {
     // CHECK: %_0 = alloca [12 x i8], align 4
     // CHECK-NEXT: %x = alloca [12 x i8], align 4
     // CHECK-NOT: alloca
-    // CHECK: [[A:%.+]] = extractvalue { i64, i32 } %0, 0
-    // CHECK-NEXT: store i64 [[A]], ptr %x, align 4
-    // CHECK-NEXT: [[B:%.+]] = extractvalue { i64, i32 } %0, 1
+    // CHECK: store i64 %0, ptr %x, align 4
     // CHECK-NEXT: [[X_8:%.+]] = getelementptr inbounds i8, ptr %x, i64 8
-    // CHECK-NEXT: store i32 [[B]], ptr [[X_8]], align 4
+    // CHECK-NEXT: store i32 %1, ptr [[X_8]], align 4
     // CHECK: [[C:%.+]] = load i64, ptr %_0, align 4
     // CHECK-NEXT: [[RET0:%.+]] = insertvalue { i64, i32 } poison, i64 [[C]], 0
     // CHECK-NEXT: [[RET_8:%.+]] = getelementptr inbounds i8, ptr %_0, i64 8
@@ -61,7 +59,7 @@ pub fn pass_three32s(x: Three32s) -> Three32s {
     x
 }
 
-// CHECK-LABEL: define{{.*}} [2 x i64] @pass_enum([2 x i64] %0)
+// CHECK-LABEL: define{{.*}} [2 x i64] @pass_enum(i64 {{.*}}%0, i64 {{.*}}%1)
 #[no_mangle]
 #[inline(never)]
 pub fn pass_enum(x: WideOrNarrow) -> WideOrNarrow {
@@ -69,7 +67,7 @@ pub fn pass_enum(x: WideOrNarrow) -> WideOrNarrow {
 }
 
 // x86_64 classifies each eightbyte; aarch64 uses a homogeneous float aggregate.
-// x86_64-LABEL: define{{.*}} { double, float } @pass_f32x3({ double, float } %0)
+// x86_64-LABEL: define{{.*}} { double, float } @pass_f32x3(double {{.*}}%0, float {{.*}}%1)
 // aarch64-LABEL: define{{.*}} [3 x float] @pass_f32x3([3 x float] %0)
 #[no_mangle]
 #[inline(never)]
@@ -102,9 +100,9 @@ pub extern "C" fn c_three32s(x: Three32s) -> u32 {
     x.a
 }
 
-// CHECK-LABEL: define{{.*}} { i64, i32 } @call_three32s({ i64, i32 } %0)
+// CHECK-LABEL: define{{.*}} { i64, i32 } @call_three32s(i64 {{.*}}%0, i32 {{.*}}%1)
 #[no_mangle]
 pub fn call_three32s(x: Three32s) -> Three32s {
-    // CHECK: [[RET:%.+]] = call { i64, i32 } @pass_three32s({ i64, i32 } {{%.+}})
+    // CHECK: [[RET:%.+]] = call { i64, i32 } @pass_three32s(i64 {{.*}}{{%.+}}, i32 {{.*}}{{%.+}})
     pass_three32s(x)
 }
